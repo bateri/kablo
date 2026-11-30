@@ -26,6 +26,8 @@ section is not released.
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-11-30
+
 ### Added
 
 - **`bateri hotkey [toggle|show|hide|pin|unpin]`** shows, hides or toggles your bateri's hotkey window, or keeps it in
