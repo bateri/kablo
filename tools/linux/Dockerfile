@@ -20,4 +20,12 @@ RUN apt-get update \
     && rustup component add clippy \
     && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
+# The gnu target's binaries (`make linux`'s tests and lints) are linked by the toolchain's own lld
+# instead of GNU ld: rustc's default on x86_64 Linux since 1.90, not yet on aarch64, where relinking
+# the tests after an edit of the bottom crate took 6.1 s with GNU ld and 3.8 s with lld. The musl
+# binaries `make dist` ships are not touched (this is the gnu target's setting alone).
+RUN arch=$(uname -m) \
+    && printf '[target.%s-unknown-linux-gnu]\nrustflags = ["-Clink-arg=-fuse-ld=lld", "-Clink-arg=-B%s/lib/rustlib/%s-unknown-linux-gnu/bin/gcc-ld"]\n' \
+        "$arch" "$(rustc --print sysroot)" "$arch" >>"$CARGO_HOME/config.toml"
+
 WORKDIR /w
