@@ -10,13 +10,14 @@ FROM rust:1.99-bookworm
 
 # `file` reports whether the release binary is statically linked; `ps` is
 # what the session tests use to find the processes of their own sessions.
-# The musl target is the host's own architecture (arm64 containers on Apple silicon,
-# x86_64 on CI): the shipped Linux binaries are static so they open on servers
-# with an older glibc.
+# Both musl targets: the shipped Linux binaries are static so they open on
+# servers with an older glibc, and `make dist` builds the two in one container
+# of the machine's own architecture — the other one is cross-built there,
+# linked by the toolchain's rust-lld (tools/dist.sh), never under emulation.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends file procps \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add clippy \
-    && rustup target add "$(uname -m)-unknown-linux-musl"
+    && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
 WORKDIR /w

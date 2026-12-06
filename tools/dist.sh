@@ -81,10 +81,37 @@ mkdir dist
 # shellcheck disable=SC2086 # the names are words on purpose
 cp $DIST_LICENSES dist/
 
-# Linux: a static musl binary, built and then opened in a container of its own
-# architecture. The other architecture than the machine's runs emulated, which
-# is slow the first time and exact. Each architecture has a target directory of
-# its own: the build scripts of one cannot run in the other.
+# Linux: static musl binaries, both built by one `cargo` in one container of
+# this machine's own architecture, from the image of `make linux` and in its
+# target directory (`target/linux`): same compiler, same flags, so a release
+# build `make linux` or `make e2e` already made is not made again. The other
+# architecture is cross-built there and linked by the toolchain's own rust-lld:
+# the musl targets bring their own C runtime and kablo has no C code, so no
+# other linker is needed. (It used to be built in an emulated container,
+# about four times slower and from nothing whenever the toolchain moved.)
+# Cargo's registry and git checkouts live in volumes, so nothing is fetched
+# again. Each binary is then looked at, and run in a container of its own
+# architecture that holds nothing but the binary: the one that is not the
+# machine's runs emulated, which only has to start it.
+docker build -q -t "$DIST_IMAGE" -f "$DIST_DOCKERFILE" tools/linux >/dev/null
+native=$(docker run --rm "$DIST_IMAGE" uname -m)
+echo "==> $DIST_LINUX_TARGETS, in a $native container"
+builds=""
+linkers=""
+for target in $DIST_LINUX_TARGETS; do
+    builds="$builds --target $target"
+    if [ "${target%%-*}" != "$native" ]; then
+        # rust-lld, and the build id the C compiler's linker writes by itself.
+        var=CARGO_TARGET_$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')
+        linkers="$linkers -e ${var}_LINKER=rust-lld -e ${var}_RUSTFLAGS=-Clink-arg=--build-id=sha1"
+    fi
+done
+# shellcheck disable=SC2086 # the flags are words on purpose
+docker run --rm \
+    -v "$PWD":/w -v kablo-linux-cargo:/usr/local/cargo/registry -v kablo-linux-cargo-git:/usr/local/cargo/git \
+    -e CARGO_TARGET_DIR=/w/target/linux -e KABLO_BUILD_VERSION $linkers "$DIST_IMAGE" \
+    cargo build --release --locked -p kablo $builds
+
 for target in $DIST_LINUX_TARGETS; do
     arch=${target%%-*}
     case $arch in
@@ -92,17 +119,10 @@ for target in $DIST_LINUX_TARGETS; do
         aarch64) platform=linux/arm64 want='ARM aarch64' ;;
         *) fail "no container platform for $target" ;;
     esac
-    image="$DIST_IMAGE-$arch"
     name=$(name_of "$target")
-    echo "==> $target, in a $platform container"
-    docker build -q --platform "$platform" -t "$image" -f "$DIST_DOCKERFILE" tools/linux >/dev/null
-    docker run --rm --platform "$platform" \
-        -v "$PWD":/w -v kablo-linux-cargo:/usr/local/cargo/registry \
-        -e CARGO_TARGET_DIR="/w/target/dist-$arch" -e KABLO_BUILD_VERSION "$image" \
-        cargo build --release --locked -p kablo --target "$target"
-    cp "target/dist-$arch/$target/release/kablo" "dist/$name"
+    cp "target/linux/$target/release/kablo" "dist/$name"
 
-    described=$(docker run --rm --platform "$platform" -v "$PWD/dist":/dist:ro "$image" file "/dist/$name")
+    described=$(docker run --rm -v "$PWD/dist":/dist:ro "$DIST_IMAGE" file "/dist/$name")
     echo "$described"
     case $described in
         *"statically linked"* | *"static-pie linked"*) ;;
@@ -112,7 +132,13 @@ for target in $DIST_LINUX_TARGETS; do
         *"$want"*) ;;
         *) fail "dist/$name is not a $arch binary" ;;
     esac
-    shown=$(docker run --rm --platform "$platform" -v "$PWD/dist":/dist:ro "$image" "/dist/$name" version)
+    # An image of the binary alone (`FROM scratch`): building it runs nothing,
+    # so it needs neither the network nor emulation.
+    bare="kablo-dist-bare:$arch"
+    printf 'FROM scratch\nCOPY %s /kablo\n' "$name" |
+        docker build -q --platform "$platform" -t "$bare" -f - dist >/dev/null
+    shown=$(docker run --rm --platform "$platform" "$bare" /kablo version)
+    docker image rm -f "$bare" >/dev/null
     echo "$shown"
     check_version "$shown" "dist/$name"
 done

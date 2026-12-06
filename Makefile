@@ -48,7 +48,8 @@ test:
 # `--locked` (a run that would change Cargo.lock fails), then the release build
 # the shipped Linux binaries are: the host architecture's musl target, which
 # must come out statically linked and must run. Target outputs go to
-# `target/linux` so they do not mix with the host's.
+# `target/linux` so they do not mix with the host's; cargo's registry and git
+# checkouts (pencere's crates) stay in volumes, so a run fetches nothing again.
 #
 # The image's Rust tag comes from the FROM line of the Dockerfile and must
 # match the local rustc's major.minor — two compilers' clippy are two
@@ -77,6 +78,7 @@ linux:
 	@$(call need_docker,linux)
 	docker build -q -t $(LINUX_IMAGE) -f $(LINUX_DOCKERFILE) tools/linux
 	docker run --rm -v "$(CURDIR)":/w -v kablo-linux-cargo:/usr/local/cargo/registry \
+		-v kablo-linux-cargo-git:/usr/local/cargo/git \
 		-e CARGO_TARGET_DIR=/w/target/linux $(LINUX_IMAGE) sh -c '\
 		set -e; \
 		cargo clippy --workspace --all-targets --locked -- -D warnings; \
@@ -101,6 +103,7 @@ e2e:
 	@$(call need_docker,e2e)
 	docker build -q -t $(LINUX_IMAGE) -f $(LINUX_DOCKERFILE) tools/linux
 	docker run --rm -v "$(CURDIR)":/w -v kablo-linux-cargo:/usr/local/cargo/registry \
+		-v kablo-linux-cargo-git:/usr/local/cargo/git \
 		-e CARGO_TARGET_DIR=/w/target/linux $(LINUX_IMAGE) sh -c '\
 		set -e; cargo build --release --locked -p kablo --target "$$(uname -m)-unknown-linux-musl"'
 	tests/e2e/run.sh "$(CURDIR)/target/linux/$$(docker run --rm $(LINUX_IMAGE) uname -m)-unknown-linux-musl/release/kablo"
@@ -127,11 +130,13 @@ notices-check:
 # and SHA256SUMS over all of them (tools/dist.sh is the how). The targets
 # and the names are the ones `kablo_proto::install` gives clients, and a test
 # reads these lines to prove it. The Linux ones are static musl builds made
-# and opened in a container of their own architecture (the one that is not the
-# machine's runs emulated); the macOS ones are cross-built by the rustup
-# toolchain, because Homebrew's rustc cannot add the standard library of the
-# Apple targets (`rustup target add <target> --toolchain $(DIST_TOOLCHAIN)`),
-# so both come from that one compiler, which is not the one `make check` uses.
+# in the image of `make linux` and in its target directory, the architecture
+# that is not the machine's cross-built (nothing compiles under emulation), and
+# each is opened in a container of its own architecture; the macOS ones are
+# cross-built by the rustup toolchain, because Homebrew's rustc cannot add the
+# standard library of the Apple targets (`rustup target add <target>
+# --toolchain $(DIST_TOOLCHAIN)`), so both come from that one compiler, which
+# is not the one `make check` uses.
 # Docker and the Apple targets are required, and a dist/ without SHA256SUMS is
 # a build that did not finish.
 DIST_VERSION = $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
