@@ -39,8 +39,14 @@ VTE_TEST = test -p vte --all-targets
 ALACRITTY_TEST = test --manifest-path vendor/alacritty_terminal/Cargo.toml --all-targets --locked \
 	--config patch.crates-io.vte.path=\"vendor/vte\"
 
+# The workspace's tests run under cargo-nextest (`brew install cargo-nextest`): each test in a
+# process of its own, all test binaries at once instead of one after another. The sessions' tests
+# mostly wait on real terminals, so the tier took half the time (254 s to 125 s) with the same
+# tests passing; a test that hangs is ended (.config/nextest.toml) instead of holding the gate
+# for ever. The forks' tests below are upstream's own harness and stay with cargo.
 test:
-	$(CARGO) test --workspace --all-targets
+	@command -v cargo-nextest >/dev/null 2>&1 || { echo "test: cargo-nextest is missing — brew install cargo-nextest"; exit 1; }
+	$(CARGO) nextest run --workspace --all-targets
 	$(CARGO) $(VTE_TEST)
 	$(CARGO) $(ALACRITTY_TEST)
 
