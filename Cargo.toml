@@ -40,3 +40,18 @@ alacritty_terminal = { version = "=0.26.0", default-features = false }
 [patch.crates-io]
 vte = { path = "vendor/vte" }
 alacritty_terminal = { path = "vendor/alacritty_terminal" }
+
+# On macOS the default development profile keeps full debug info in object files beside every
+# build, and never removes the ones a rebuild replaces: each edit left about 3 400 more of them
+# in target/debug/deps, and a checkout gathered 292 000 (8 GB). With line tables only and split
+# debug info off nothing is kept beside the build. Backtrace frames lose file:line on macOS (a
+# panic's message still says where); `CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=packed` brings them back
+# for a run. Linux keeps its line tables in the binary, so `make linux` loses nothing.
+# Dependencies carry none at all: nobody steps through them, and without it a clean test build
+# of pencere (whose crates this one takes) was 7% smaller and 5% cheaper on top of the above.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "off"
+
+[profile.dev.package."*"]
+debug = false
