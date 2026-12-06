@@ -34,6 +34,9 @@ enum Seq {
     Osc,
 }
 
+/// The control that rings the bell, and ends an OSC.
+const BEL: u8 = 0x07;
+
 /// How many bytes of capacity [`Tail`] keeps once a sequence ends — one large OSC 52 must
 /// not pin its size for the session's life.
 const TAIL_KEEP: usize = 4096;
@@ -160,16 +163,28 @@ impl Tail {
         &self.marks
     }
 
-    /// The marks told by `left`, sequences as [`Marks::write`] writes them, and by `since`, the
-    /// stream after them, in place of the ones this tail followed; `also` is one more, the
-    /// newest. What this tail is in the middle of stays.
+    pub(crate) fn marks_mut(&mut self) -> &mut Marks {
+        &mut self.marks
+    }
+
+    /// The marks told by `left`, sequences as [`Marks::write_lasting`] writes them and the status
+    /// after them, and by `since`, the stream after them, in place of the ones this tail
+    /// followed; `also` is one more, the newest. What this tail is in the middle of stays.
+    ///
+    /// What `left` says of the status is the status the stream had when it was written; if it
+    /// says nothing (it comes from a relay that did not keep one) the records are not known.
     pub(crate) fn take_marks(&mut self, left: &[u8], since: &[u8], also: Option<&[u8]>) {
+        let before = self.marks.status().changes();
         let mut told = Tail::default();
+        told.marks.status_mut().forget();
+        told.marks.carrying(true);
         told.feed(left);
+        told.marks.carrying(false);
         told.feed(since);
         if let Some(payload) = also {
             told.marks.osc(payload);
         }
+        told.marks.status_mut().follow(before);
         self.marks = told.marks;
     }
 
@@ -201,6 +216,14 @@ impl Tail {
             0x18 | 0x1a => self.ground(),
             0x1b => self.escape(),
             _ => {}
+        }
+    }
+
+    /// A C0 control the parser executes inside an escape or a CSI: the bell is the only one
+    /// anything here follows.
+    fn executed(&mut self, byte: u8) {
+        if byte == BEL {
+            self.marks.bell();
         }
     }
 
@@ -238,13 +261,15 @@ impl Tail {
                 if need > 0 {
                     self.bytes.push(byte);
                     self.utf8_need = need;
+                } else if byte == BEL {
+                    self.marks.bell();
                 }
             }
             Seq::Escape => match byte {
                 0x18 | 0x1a => self.ground(),
                 // A second ESC is ignored, not a restart (vte's `advance_esc`).
                 0x1b => {}
-                _ if executed => {}
+                _ if executed => self.executed(byte),
                 0x20..=0x2f => self.enter(byte, Seq::EscapeIntermediate),
                 0x50 => self.enter(byte, Seq::DcsEntry),
                 0x58 | 0x5e => self.enter(byte, Seq::Ignored),
@@ -254,19 +279,20 @@ impl Tail {
                 // `ESC c`, a full reset (no intermediate: that is another sequence).
                 0x63 => {
                     self.kept.reset();
+                    self.marks.reset();
                     self.ground();
                 }
                 0x30..=0x7e => self.ground(),
                 _ => {}
             },
             Seq::EscapeIntermediate => match byte {
-                _ if executed => {}
+                _ if executed => self.executed(byte),
                 0x20..=0x2f => self.bytes.push(byte),
                 0x30..=0x7e => self.ground(),
                 _ => self.anywhere(byte),
             },
             Seq::Csi => match byte {
-                _ if executed => {}
+                _ if executed => self.executed(byte),
                 0x20..=0x3f => self.bytes.push(byte),
                 0x40..=0x7e => {
                     self.kept.csi(&self.bytes, byte);
@@ -338,17 +364,17 @@ impl Tail {
 }
 
 /// How far the ground state goes on unmoved, with no character half read: ASCII other than
-/// `ESC`, the bytes no character starts with, and whole characters of UTF-8, each of which
-/// [`Tail::step`] takes a byte at a time and comes back to the ground from with nothing
-/// kept. It stops at an `ESC` and at a character that is cut or malformed, which the step
-/// reads.
+/// `ESC` and the bell, the bytes no character starts with, and whole characters of UTF-8, each
+/// of which [`Tail::step`] takes a byte at a time and comes back to the ground from with nothing
+/// kept. It stops at an `ESC`, at a bell and at a character that is cut or malformed, which the
+/// step reads.
 fn ground_run(bytes: &[u8]) -> usize {
     let mut at = 0;
     loop {
         let rest = bytes.get(at..).unwrap_or_default();
-        at += skim::until(rest, |byte| byte == 0x1b || byte >= 0x80);
+        at += skim::until(rest, |byte| byte == 0x1b || byte == BEL || byte >= 0x80);
         let need = match bytes.get(at) {
-            None | Some(0x1b) => return at,
+            None | Some(0x1b | 0x07) => return at,
             Some(0xc2..=0xdf) => 1,
             Some(0xe0..=0xef) => 2,
             Some(0xf0..=0xf4) => 3,
@@ -407,6 +433,11 @@ mod tests {
             "\x1b]52;c;aGVsbG8=\x18after a cancel\x1b]6;\x01\x02ignored\x7f\x07",
             "\x1b_Ga=t,m=1;QUJD\x1b\\\x1b_Gm=0;REVG\x1b\\\x1b_G\x1bcancelled\x1b_Gq;\x1a",
             "\x1bP1$qm\x1b\\\x1bPq#0;1;2\u{9c}\x1bX sos body\x1b\\\x1b^ pm\x18x",
+            // Bells (bare, in an escape, in a CSI; not the one that ends an OSC or sits in a
+            // string) and what the status reads.
+            "ring\x07 \x1b\x07(B \x1b[1\x07m \x1bP1$q\x07\x1b\\\x1b_G\x07\x1b\\\x1bX\x07\x1b\\",
+            "\x1b]7501;state=working:app=x\x07\x1b]9;4;1;50\x07\x1b]9;hi\x07\x1b]777;notify;t;b\x07",
+            "\x1b]133;A;bt_block=3\x07\x1b]133;C\x07\x1b]133;D;3;bt_block=3\x07\x1b]7501;state=clear\x1b\\",
             "\x1bc\x1b(B\x1b)0\x1b#8\x1b \x1b\x1b[\x1b]",
         ] {
             stream.extend_from_slice(part.as_bytes());

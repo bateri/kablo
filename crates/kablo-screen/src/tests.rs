@@ -9,6 +9,7 @@ use alacritty_terminal::term::cell::{Cell as TermCell, Flags};
 use alacritty_terminal::vte::ansi::{
     CharsetIndex, Color, CursorShape, CursorStyle, KeyboardModes, Rgb,
 };
+use kablo_proto::program_status::{MAX_TITLE, STATUS_PAYLOAD_LIMIT, State};
 
 use super::*;
 use crate::image::{LAST_SETTABLE_COLOR, MODES, MODES_NOT_WRITTEN, Pen, Probed, encode, live_link};
@@ -1572,4 +1573,522 @@ fn a_screen_keeps_the_line_being_typed_only_when_it_is_the_newest_it_read() {
     over.take_marks(left, b"");
     let image = over.image();
     assert!(!image.windows(4).any(|window| window == b"gone"));
+}
+
+// ─── what the stream says of the program that runs ──────────────────────────────────
+
+fn status_after(bytes: &[u8]) -> Status {
+    fed(80, 24, bytes).status().clone()
+}
+
+fn state_of(status: &Status, id: &str) -> Option<State> {
+    status.records().get(id).map(|record| record.state)
+}
+
+/// What two statuses say, leaving out how many times each changed on its way there.
+fn same_status(a: &Status, b: &Status) {
+    assert_eq!(a.records(), b.records());
+    assert_eq!(
+        (a.known(), a.bells(), a.notices(), a.notice(), a.running()),
+        (b.known(), b.bells(), b.notices(), b.notice(), b.running())
+    );
+    assert_eq!((a.ended(), a.exit()), (b.ended(), b.exit()));
+}
+
+#[test]
+fn reports_are_kept_as_records_the_way_the_terminal_reads_them() {
+    // "Refactor" / "Allow edit?" / "Next".
+    let mut screen = screen(80, 24);
+    screen.feed(b"\x1b]7501;state=working:title=UmVmYWN0b3I=\x07");
+    let record = screen.status().records().get("").expect("a record").clone();
+    assert_eq!(record.state, State::Working);
+    assert_eq!(record.title.as_deref(), Some("Refactor"));
+    screen.feed(b"\x1b]7501;state=blocked:kind=permission:msg=QWxsb3cgZWRpdD8=\x1b\\");
+    let record = screen.status().records().get("").expect("a record");
+    assert_eq!(record.state, State::Blocked);
+    assert_eq!(record.msg.as_deref(), Some("Allow edit?"));
+    assert_eq!(record.title, None, "a report replaces its record");
+    assert!(record.entered > 1, "a new state starts its clock");
+    let entered = record.entered;
+    screen.feed(b"\x1b]7501;state=blocked:id=sub:app=codex\x07\x1b]7501;state=blocked\x07");
+    let status = screen.status();
+    assert_eq!(status.records().len(), 2);
+    assert_eq!(status.records().effective_app("sub"), Some("codex"));
+    assert_eq!(
+        status.records().get("").map(|record| record.entered),
+        Some(entered),
+        "a repeated state keeps when it was entered"
+    );
+    screen.feed(b"\x1b]7501;state=clear\x07");
+    assert!(screen.status().records().is_empty());
+    assert!(screen.status().known());
+}
+
+#[test]
+fn a_report_cut_into_any_reads_is_read_once() {
+    let stream: &[u8] = b"text\x1b]7501;state=working:app=claude:title=UmVmYWN0b3I=\x07more\
+        \x1b]7501;state=blocked:id=a/b\x1b\\\x1b]9;4;1;5\x07\x1b]9;done\x07\x1b]777;notify;t;b\x07";
+    let whole = status_after(stream);
+    assert_eq!(whole.records().len(), 2);
+    assert_eq!(whole.notices(), 2);
+    for first in 0..=stream.len() {
+        let mut cut = screen(80, 24);
+        let (head, rest) = stream.split_at(first);
+        cut.feed(head);
+        cut.feed(rest);
+        assert_eq!(*cut.status(), whole, "one cut at {first}");
+    }
+    let mut bytewise = screen(80, 24);
+    for byte in stream {
+        bytewise.feed(&[*byte]);
+    }
+    assert_eq!(*bytewise.status(), whole);
+}
+
+#[test]
+fn a_report_over_its_limit_is_dropped_and_the_sequence_after_it_is_read() {
+    let mut stream = b"\x1b]7501;state=working:title=".to_vec();
+    stream.extend(std::iter::repeat_n(b'Q', STATUS_PAYLOAD_LIMIT + 1));
+    stream.extend_from_slice(b"\x07\x1b]7501;state=idle:id=next\x07");
+    let status = status_after(&stream);
+    assert_eq!(status.records().len(), 1);
+    assert_eq!(state_of(&status, "next"), Some(State::Idle));
+}
+
+#[test]
+fn a_report_the_protocol_drops_changes_nothing() {
+    let mut screen = fed(80, 24, b"\x1b]7501;state=working:app=claude-code\x07");
+    let before = screen.status().clone();
+    for bad in [
+        &b"\x1b]7501;state=working:app=bad name\x07"[..],
+        b"\x1b]7501;state=sleeping\x07",
+        b"\x1b]7501;state=blocked:msg=!!!!\x07",
+        b"\x1b]7501;state=working:id=a//b\x07",
+        b"\x1b]7501;?\x07",
+        b"\x1b]7501\x07",
+    ] {
+        screen.feed(bad);
+        assert_eq!(*screen.status(), before, "{:?}", lossy(bad));
+    }
+    assert_eq!(
+        screen
+            .status()
+            .records()
+            .get("")
+            .and_then(|r| r.app.as_deref()),
+        Some("claude-code")
+    );
+}
+
+#[test]
+fn the_progress_bar_stands_in_for_the_root_record_until_a_program_reports() {
+    let mut screen = screen(80, 24);
+    screen.feed(b"\x1b]9;4;1;40\x07");
+    let record = screen.status().records().get("").expect("a record");
+    assert_eq!((record.state, record.progress), (State::Working, Some(40)));
+    screen.feed(b"\x1b]9;4;0\x07");
+    assert!(screen.status().records().is_empty());
+    assert_eq!(
+        screen.status().notices(),
+        0,
+        "a progress bar is no notification"
+    );
+    screen.feed(b"\x1b]7501;state=idle\x07\x1b]9;4;1;5\x07");
+    assert_eq!(
+        state_of(screen.status(), ""),
+        Some(State::Idle),
+        "the program speaks for itself"
+    );
+    // A full reset brings the stand-in back.
+    screen.feed(b"\x1bc\x1b]9;4;3\x07");
+    assert_eq!(state_of(screen.status(), ""), Some(State::Working));
+}
+
+#[test]
+fn notifications_are_counted_and_the_last_one_is_kept() {
+    let mut screen = screen(80, 24);
+    screen.feed(b"\x1b]9;build finished\x07");
+    assert_eq!(screen.status().notices(), 1);
+    assert_eq!(
+        screen.status().notice(),
+        Some(&Notice {
+            title: None,
+            body: "build finished".into()
+        })
+    );
+    screen.feed(b"\x1b]777;notify;CI;tests passed; 3 skipped\x07");
+    assert_eq!(screen.status().notices(), 2);
+    assert_eq!(
+        screen.status().notice(),
+        Some(&Notice {
+            title: Some("CI".into()),
+            body: "tests passed; 3 skipped".into()
+        })
+    );
+    // ConEmu's commands, another command of the number, and nothing to say are none.
+    screen.feed(b"\x1b]9;9;/tmp\x07\x1b]9;4\x07\x1b]777;preexec\x07\x1b]777;notify\x07\x1b]9;\x07\x1b]9;  \x07");
+    assert_eq!(screen.status().notices(), 2);
+    screen.feed(
+        b"\x1b]9;42 tests passed\x07\x1b]777;notify;;done\x07\x1b]777;notify;only a title\x07",
+    );
+    assert_eq!(screen.status().notices(), 5);
+    assert_eq!(
+        screen.status().notice().map(|notice| notice.body.as_str()),
+        Some("only a title")
+    );
+    // Over its bound it is dropped and the next sequence is read; a title is cut at its own.
+    let mut long = b"\x1b]9;".to_vec();
+    long.extend(std::iter::repeat_n(b'x', 1025));
+    long.extend_from_slice(b"\x07\x1b]777;notify;");
+    long.extend(std::iter::repeat_n("\u{e9}".as_bytes(), 200).flatten());
+    long.extend_from_slice(b";body\x07");
+    screen.feed(&long);
+    assert_eq!(screen.status().notices(), 6);
+    let title = screen
+        .status()
+        .notice()
+        .and_then(|notice| notice.title.clone())
+        .expect("a title");
+    assert!(title.len() <= 256 && title.chars().all(|c| c == '\u{e9}'));
+}
+
+#[test]
+fn the_bell_is_one_that_ends_no_sequence() {
+    let bells = |bytes: &[u8]| status_after(bytes).bells();
+    assert_eq!(bells(b"ring\x07 twice\x07"), 2);
+    assert_eq!(
+        bells(b"\x1b]0;a title\x07\x1b]7;file:///x\x07"),
+        0,
+        "an OSC's end"
+    );
+    assert_eq!(bells(b"\x1b]0;a title\x1b\\\x07"), 1);
+    assert_eq!(
+        bells(b"\x1b\x07(B\x1b[1\x07m"),
+        2,
+        "the parser executes it inside an escape"
+    );
+    assert_eq!(
+        bells(b"\x1bP1$q\x07\x1b\\\x1b_G\x07\x1b\\\x1bX\x07\x1b\\"),
+        0,
+        "in a string"
+    );
+    assert_eq!(bells(b"\xe6\x97\x07"), 1, "a character cut by a bell");
+    assert_eq!(bells(b"\x1b]9;hi\x07"), 0);
+}
+
+#[test]
+fn a_command_runs_between_the_marks_that_start_and_end_it() {
+    let mut screen = screen(80, 24);
+    screen.feed(b"\x1b]133;A;bt_block=1\x07\x1b]133;B\x07");
+    assert!(!screen.status().running());
+    screen.feed(b"\x1b]133;C\x07output");
+    assert!(screen.status().running());
+    screen.feed(b"\x1b]133;D;3;bt_block=1\x07");
+    let status = screen.status();
+    assert_eq!(
+        (status.running(), status.ended(), status.exit()),
+        (false, 1, Some(3))
+    );
+    screen.feed(b"\x1b]133;A;bt_block=2\x07\x1b]133;C\x07\x1b]133;D;bt_block=2\x07");
+    let status = screen.status();
+    assert_eq!(
+        (status.ended(), status.exit()),
+        (2, None),
+        "no code, no exit"
+    );
+    // A prompt that finds a command still open closes it.
+    screen.feed(b"\x1b]133;C\x07\x1b]133;A;bt_block=3\x07");
+    let status = screen.status();
+    assert_eq!(
+        (status.running(), status.ended(), status.exit()),
+        (false, 3, None)
+    );
+    screen.feed(b"\x1b]133;A;bt_block=4\x07");
+    assert_eq!(screen.status().ended(), 3, "nothing was running");
+}
+
+#[test]
+fn a_prompt_and_the_end_of_a_command_end_the_programs_that_were_there_not_their_results() {
+    let mut screen = screen(80, 24);
+    screen.feed(
+        b"\x1b]7501;state=working:id=a\x07\x1b]7501;state=blocked:id=b\x07\x1b]7501;state=idle:id=c\x07\
+          \x1b]7501;state=done:id=d\x07\x1b]7501;state=error:id=e\x07",
+    );
+    screen.feed(b"\x1b]133;A;bt_block=1\x07");
+    let ids: Vec<&str> = screen
+        .status()
+        .records()
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_eq!(ids, ["d", "e"]);
+    screen.feed(b"\x1b]7501;state=working\x07\x1b]133;D;0;bt_block=1\x07");
+    let ids: Vec<&str> = screen
+        .status()
+        .records()
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_eq!(ids, ["d", "e"], "the end of the command took it");
+}
+
+#[test]
+fn the_marks_of_another_shell_do_not_end_what_this_terminal_started() {
+    let mut screen = screen(80, 24);
+    screen.feed(b"\x1b]133;A;bt_block=1\x07\x1b]133;C\x07\x1b]7501;state=working\x07");
+    // A shell behind ssh with bateri's integration, and one with its own.
+    screen.feed(
+        b"\x1b]133;A;bt_remote=1.2.3\x07\x1b]133;D;0;bt_remote=1.2.3\x07\x1b]133;A\x07\x1b]133;D;0\x07",
+    );
+    let status = screen.status();
+    assert!(status.running());
+    assert_eq!(status.ended(), 0);
+    assert_eq!(state_of(status, ""), Some(State::Working));
+    // A terminal whose shell never said who it is takes every mark as its own.
+    let status = status_after(b"\x1b]133;C\x07\x1b]7501;state=working\x07\x1b]133;D;0\x07");
+    assert_eq!(
+        (status.running(), status.ended(), status.exit()),
+        (false, 1, Some(0))
+    );
+    assert!(status.records().is_empty());
+}
+
+#[test]
+fn a_full_reset_takes_the_records_and_not_the_counters() {
+    let mut screen = fed(
+        80,
+        24,
+        b"\x07\x1b]9;hi\x07\x1b]133;C\x07\x1b]7501;state=done\x07",
+    );
+    screen.feed(b"\x1bc");
+    let status = screen.status();
+    assert!(status.records().is_empty());
+    assert_eq!(
+        (status.bells(), status.notices(), status.running()),
+        (1, 1, true)
+    );
+}
+
+#[test]
+fn what_is_not_known_is_not_an_empty_list_until_a_program_reports() {
+    let mut screen = screen(80, 24);
+    assert!(
+        screen.status().known(),
+        "a screen that read the stream from its start knows"
+    );
+    screen.status_unknown();
+    assert!(!screen.status().known());
+    let changes = screen.status().changes();
+    screen.status_unknown();
+    assert_eq!(screen.status().changes(), changes, "nothing changed");
+    screen.feed(b"plain text \x1b]7501;?\x07");
+    assert!(!screen.status().known(), "a question is no report");
+    screen.feed(b"\x1b]7501;state=idle\x07");
+    assert!(screen.status().known());
+    screen.status_unknown();
+    screen.feed(b"\x1bc");
+    assert!(screen.status().known(), "a reset leaves nothing to doubt");
+}
+
+#[test]
+fn changes_move_with_what_the_status_says_and_only_then() {
+    let mut screen = screen(80, 24);
+    let mut last = screen.status().changes();
+    let mut moved = |screen: &Screen, bytes: &str| {
+        let now = screen.status().changes();
+        let moved = now != last;
+        last = now;
+        assert!(moved, "{bytes:?}");
+    };
+    for bytes in [
+        "\x07",
+        "\x1b]9;hi\x07",
+        "\x1b]7501;state=working\x07",
+        "\x1b]133;C\x07",
+        "\x1b]133;D;0\x07",
+    ] {
+        screen.feed(bytes.as_bytes());
+        moved(&screen, bytes);
+    }
+    for quiet in [
+        "plain text\r\n",
+        "\x1b]0;title\x07",
+        "\x1b[1;31mred\x1b[0m",
+        "\x1b]7;file:///x\x07",
+    ] {
+        screen.feed(quiet.as_bytes());
+        assert_eq!(screen.status().changes(), last, "{quiet:?}");
+    }
+}
+
+#[test]
+fn an_image_leaves_the_status_as_it_was_and_tells_none_of_it() {
+    let mut stream = SHELL.to_vec();
+    stream.extend_from_slice(
+        b"\x07\x1b]9;hello\x07\x1b]7501;state=blocked:app=claude:msg=QWxsb3cgZWRpdD8=\x07\x1b]777;notify;t;b\x07\
+          \x1b]133;C\x07",
+    );
+    let mut screen = fed(80, 24, &stream);
+    let before = screen.status().clone();
+    assert_eq!(before.bells(), 1);
+    assert_eq!(before.ended(), 1, "the shell's one command ended before");
+    for _ in 0..2 {
+        let image = screen.image();
+        assert_eq!(
+            *screen.status(),
+            before,
+            "the rebuild counted nothing again"
+        );
+        for what in [&b"7501"[..], b"]9;", b"]777;", b"kablo", b"\x07\x1b]133;C"] {
+            let told = image.windows(what.len()).any(|window| window == what);
+            assert_eq!(told, what.starts_with(b"\x07"), "{:?}", lossy(what));
+        }
+    }
+}
+
+/// What the screen before this one left of the shell's marks, written by the relay that came
+/// before the status: the marks of `SHELL` that last, as sequences, and nothing after them.
+const LEFT_BEFORE_THE_STATUS: &[u8] = b"\x1b]133;A;bt_block=1\x07\x1b]133;B\x07\x1b]8133;e\x07\
+\x1b]133;C\x07\x1b]133;D;0;bt_block=1\x07\x1b]133;A;bt_block=2\x07\x1b]7;file:///Users/me/src\x07\
+\x1b]8133;b;bWFpbg==\x07\x1b]133;B\x07\x1b]8133;w\x07";
+
+#[test]
+fn the_status_is_left_after_the_marks_in_sequences_an_old_reader_passes_over() {
+    let mut before = fed(40, 8, SHELL);
+    before.feed(b"\x1b]7501;state=working\x07\x1b]9;hi\x07");
+    let left = before.marks_left();
+    assert!(
+        left.starts_with(LEFT_BEFORE_THE_STATUS),
+        "{:?}",
+        lossy(&left)
+    );
+    let rest = left.get(LEFT_BEFORE_THE_STATUS.len()..).expect("the rest");
+    assert!(!rest.is_empty());
+    // All of it is sequences of one name that is none of the three the marks' reader keeps.
+    let mut sequences = 0;
+    for sequence in rest.split_inclusive(|&byte| byte == 0x07) {
+        assert!(sequence.starts_with(b"\x1b]kablo;") && sequence.ends_with(b"\x07"));
+        assert!(
+            sequence
+                .iter()
+                .all(|&byte| byte == 0x1b || (0x20..0x7f).contains(&byte) || byte == 0x07)
+        );
+        sequences += 1;
+    }
+    assert_eq!(sequences, 2, "a record and the rest");
+    // The marks come out of the whole as they come out of the part an old reader takes.
+    let (mut old, mut new) = (screen(40, 8), screen(40, 8));
+    old.take_marks(LEFT_BEFORE_THE_STATUS, b"");
+    new.take_marks(&left, b"");
+    assert_eq!(marks_of(&old.tail), marks_of(&new.tail));
+}
+
+#[test]
+fn a_relay_that_kept_no_status_leaves_records_nobody_knows() {
+    let mut next = screen(40, 8);
+    next.feed(b"\x1b]7501;state=idle\x07");
+    assert!(next.status().known());
+    next.take_marks(LEFT_BEFORE_THE_STATUS, b"\x1b]133;D;0;bt_block=2\x07");
+    assert!(!next.status().known(), "not an empty list");
+    assert!(next.status().records().is_empty());
+    assert_eq!(
+        marks_of(&next.tail).first().map(String::as_str),
+        Some("133;A;bt_block=1"),
+        "the marks are taken as ever"
+    );
+    next.feed(b"\x1b]7501;state=working\x07");
+    assert!(next.status().known());
+}
+
+#[test]
+fn the_status_a_relay_left_is_the_status_of_the_one_that_takes_its_place() {
+    let mut before = fed(
+        80,
+        24,
+        b"\x1b]133;A;bt_block=1\x07\x1b]133;C\x07\x1b]7501;state=working:app=claude:title=UmVmYWN0b3I=\x07\
+          \x1b]7501;state=blocked:id=sub:kind=question:msg=QWxsb3cgZWRpdD8=\x07\x1b]7501;state=working:app=claude\x07\
+          \x07\x07\x1b]9;hello\x07\x1b]777;notify;CI;all green\x07 more\r\n",
+    );
+    let left = before.marks_left();
+    // The next one has read the part of the stream the ring still holds, which holds none of
+    // the reports; the stream after them is what `since` says.
+    let mut next = screen(80, 24);
+    next.feed(b"more\r\n");
+    next.take_marks(&left, b"");
+    same_status(next.status(), before.status());
+    assert_eq!(
+        next.status().records(),
+        before.status().records(),
+        "numbers and all"
+    );
+    assert_eq!(
+        next.status().records().effective_app("sub"),
+        Some("claude"),
+        "the root's name reaches the one under it"
+    );
+    assert!(next.status().changes() > 0);
+    // And what came after goes on from there.
+    next.take_marks(
+        &left,
+        b"\x07\x1b]7501;state=done\x07\x1b]9;again\x07\x1b]133;D;5;bt_block=1\x07",
+    );
+    let status = next.status();
+    assert_eq!(
+        (
+            status.bells(),
+            status.notices(),
+            status.ended(),
+            status.exit()
+        ),
+        (3, 3, 1, Some(5))
+    );
+    assert!(!status.running());
+    assert_eq!(state_of(status, ""), Some(State::Done));
+    assert_eq!(
+        state_of(status, "sub"),
+        None,
+        "the end of the command took what was live"
+    );
+    // A relay that did not know hands on what it did not know.
+    before.status_unknown();
+    let mut after = screen(80, 24);
+    after.take_marks(&before.marks_left(), b"");
+    assert!(!after.status().known());
+    assert_eq!(
+        after.status().records().len(),
+        2,
+        "what it knew is not lost"
+    );
+    after.feed(b"\x1b]7501;state=idle:id=x\x07");
+    assert!(after.status().known());
+}
+
+#[test]
+fn a_program_cannot_hand_over_a_status_of_its_own_in_its_stream() {
+    let status = status_after(
+        b"\x1b]kablo;s;known=0;bells=99;running=1\x07\x1b]kablo;r;99;99;state=idle\x07",
+    );
+    assert_eq!(
+        (status.known(), status.bells(), status.running()),
+        (true, 0, false)
+    );
+    assert!(status.records().is_empty());
+    // A stranger's, or a later version's, in a relay's note is skipped, not taken for ours.
+    let mut next = screen(80, 24);
+    next.take_marks(
+        b"\x1b]kablo;x;whatever\x07\x1b]kablo;s;bells=2;future=1;exit=oops\x07\x1b]kablo;r;nope\x07",
+        b"",
+    );
+    assert_eq!(next.status().bells(), 2);
+    assert!(next.status().records().is_empty());
+}
+
+#[test]
+fn a_titles_limit_is_the_protocols() {
+    let long = "QUFB".repeat(MAX_TITLE / 3 + 2);
+    assert!(
+        status_after(format!("\x1b]7501;state=idle:title={long}\x07").as_bytes())
+            .records()
+            .is_empty()
+    );
 }

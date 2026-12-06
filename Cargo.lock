@@ -300,6 +300,7 @@ name = "kablo-screen"
 version = "0.12.1"
 dependencies = [
  "alacritty_terminal",
+ "kablo-proto",
 ]
 
 [[package]]

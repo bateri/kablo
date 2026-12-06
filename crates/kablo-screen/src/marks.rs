@@ -40,12 +40,21 @@
 //! terminal's, and the shell's state is what it was; a forgotten row takes its block's marks
 //! nowhere a terminal would draw them (a block whose rows are gone is drawn in none).
 //!
+//! **The program's own status rides the same walk** ([`crate::status::Status`]): `OSC 7501`, the
+//! progress bar and notifications (`OSC 9`, `OSC 777`), and what the shell's `OSC 133` marks say of
+//! a command running. It is kept beside the marks and is not one: an image never tells it again
+//! (a terminal fed the image would act on a notification twice), and what is left for the next
+//! relay writes it after the marks, as sequences no terminal has ([`Marks::write_status`]) and
+//! that only that relay's reading of them ([`Marks::carrying`]) takes.
+//!
 //! The rules of the framing are the parser's ([`crate::tail::Tail`]: `BEL`, `CAN`, `SUB` and
 //! `ESC` end the sequence and dispatch it; the C0 controls inside it are dropped), so the marks
 //! are the ones a terminal reading the same stream would see. The number is the sequence's
 //! first field exactly as written.
 
 use std::collections::VecDeque;
+
+use crate::status::{CARRY, Status};
 
 /// The semantic prompt marks' number.
 const PROMPT: &[u8] = b"133";
@@ -75,6 +84,15 @@ pub(crate) const DIRECTORY_LIMIT: usize = 16 * 1024;
 
 /// How many hosts' directories are kept, the newest.
 pub(crate) const DIRECTORY_HOSTS: usize = 8;
+
+/// The program status protocol's number.
+const STATUS: &[u8] = b"7501";
+
+/// iTerm2's notification and ConEmu's progress bar share this number.
+const NINE: &[u8] = b"9";
+
+/// urxvt's notification number.
+const RXVT: &[u8] = b"777";
 
 /// The OSC 8133 kinds that say what is so; the others say what happened once.
 const DOCK_KINDS: &[u8] = b"ueobwg";
@@ -110,12 +128,18 @@ pub(crate) struct Marks {
     last: Vec<(Kind, Mark)>,
     /// The order of the next mark.
     next: u64,
+    /// What the stream says of the program that runs.
+    status: Status,
+    /// What is read is what a relay left for this one: the sequences that carry [`Status`]
+    /// across are taken. A program's stream is not trusted with them.
+    carrying: bool,
 }
 
 impl PartialEq for Marks {
-    /// Two are alike when they would write the same: the same marks in the same order.
+    /// Two are alike when they would write the same: the same marks in the same order, and the
+    /// same status.
     fn eq(&self, other: &Self) -> bool {
-        self.in_order() == other.in_order()
+        self.in_order() == other.in_order() && self.status == other.status
     }
 }
 
@@ -139,7 +163,48 @@ impl Marks {
                 dock_kind(payload.get(DOCK.len() + 1..).unwrap_or_default())
         {
             self.keep_last(Kind::Dock(names.into(), kind), payload, DOCK_LIMIT);
+        } else {
+            let rest = payload.get(number.len() + 1..).unwrap_or_default();
+            if number == STATUS {
+                self.status.report(rest);
+            } else if number == NINE {
+                self.status.nine(rest);
+            } else if number == RXVT {
+                self.status.rxvt(rest);
+            } else if number == CARRY && self.carrying {
+                self.status.carry(rest);
+            }
         }
+    }
+
+    /// What the stream says of the program that runs.
+    pub(crate) fn status(&self) -> &Status {
+        &self.status
+    }
+
+    pub(crate) fn status_mut(&mut self) -> &mut Status {
+        &mut self.status
+    }
+
+    /// Puts the status back as it was: what a screen that rebuilds itself from its image keeps.
+    pub(crate) fn set_status(&mut self, status: Status) {
+        self.status = status;
+    }
+
+    /// Whether the sequences that carry the status across are taken (while a relay's note is
+    /// read); the status is not known until the note says so.
+    pub(crate) fn carrying(&mut self, on: bool) {
+        self.carrying = on;
+    }
+
+    /// A bell the parser executes.
+    pub(crate) fn bell(&mut self) {
+        self.status.bell();
+    }
+
+    /// A full reset.
+    pub(crate) fn reset(&mut self) {
+        self.status.reset();
     }
 
     fn stamp(&mut self) -> u64 {
@@ -152,6 +217,7 @@ impl Marks {
         if payload.len() > MARK_LIMIT {
             return;
         }
+        self.status.mark(payload);
         let at = self.stamp();
         self.prompt_bytes += payload.len();
         self.prompts.push_back(Mark {
@@ -246,6 +312,12 @@ impl Marks {
             self.ordered(|kind| !matches!(kind, Kind::Dock(_, TYPED))),
             out,
         );
+    }
+
+    /// The status for the next relay, to be written after [`Marks::write_lasting`]: a relay
+    /// that reads only the marks passes over it, a sequence it knows no number of.
+    pub(crate) fn write_status(&self, out: &mut Vec<u8>) {
+        self.status.write(out);
     }
 }
 

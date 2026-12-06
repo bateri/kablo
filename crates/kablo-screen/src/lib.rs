@@ -36,6 +36,14 @@
 //! prompt from them has them back with the screen. Neither `ESC c` nor a forget of the history
 //! takes them away.
 //!
+//! **What the program says of itself is kept apart** ([`Status`]): the records it keeps with
+//! `OSC 7501` (read with the rules of `kablo_proto::program_status`), the bell, notifications
+//! (`OSC 9`, `OSC 777`) and whether a command is running. The screen reads no clock; whoever
+//! looks at it stamps the time of what it sees change. It is not in an image (a client fed
+//! one would act on it again) and a rebuild of the screen from its image keeps it; a relay that
+//! is replaced leaves it to the next with the marks ([`Screen::marks_left`]), and a screen that
+//! did not get it says it does not know the records ([`Status::known`]).
+//!
 //! **What it does not**: kitty graphics (the parser drops those commands; an image is a
 //! text screen); any other mode `alacritty_terminal` keeps no bit for; the selection and vi mode, which are the terminal's own; a title that was never set
 //! after one that was comes back as the empty title; G2 or G3 as the active character set
@@ -70,6 +78,7 @@ mod kept;
 mod keys;
 mod marks;
 mod skim;
+mod status;
 mod tail;
 mod text;
 
@@ -85,6 +94,7 @@ use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{ClearMode, Handler, Processor, Timeout};
 
 pub use keys::{Key, Modes, Mods};
+pub use status::{Notice, Status};
 
 use image::Size;
 use tail::Tail;
@@ -211,18 +221,36 @@ impl Screen {
         }
     }
 
+    /// What the stream says of the program that runs in the terminal: the records it keeps with
+    /// `OSC 7501`, the bell, notifications and whether a command is running. It is the screen's
+    /// own state: an image never carries it and rebuilding the screen from one keeps it.
+    pub fn status(&self) -> &Status {
+        self.tail.marks().status()
+    }
+
+    /// Says the screen does not know what the program reported before: it took the place of
+    /// another without being told ([`Status::known`]). Reading a report makes it known again.
+    pub fn status_unknown(&mut self) {
+        self.tail.marks_mut().status_mut().forget();
+    }
+
     /// The shell's marks for the screen that comes after this one when the relay is replaced, all
-    /// but the line the person is typing ([`Screen::take_marks`]).
+    /// but the line the person is typing, and after them the program's status
+    /// ([`Screen::take_marks`]). The status is written as sequences the marks' reader passes over,
+    /// so a relay that keeps only the marks reads this as it always did.
     pub fn marks_left(&self) -> Vec<u8> {
         let mut left = Vec::new();
         self.tail.marks().write_lasting(&mut left);
+        self.tail.marks().write_status(&mut left);
         left
     }
 
     /// The shell's marks from the screen this one comes after: `left` is its
     /// [`Screen::marks_left`], `since` the stream from where it stood to where this screen stands.
     /// They take the place of the ones this screen read, which came from a part of that same
-    /// stream, except for the line the person is typing when that is the newest it read.
+    /// stream, except for the line the person is typing when that is the newest it read. The
+    /// status is the one `left` wrote, and when `left` has none (the relay before kept none) the
+    /// records are not known ([`Status::known`]).
     pub fn take_marks(&mut self, left: &[u8], since: &[u8]) {
         let typing = self.tail.marks().typing().map(<[u8]>::to_vec);
         self.tail.take_marks(left, since, typing.as_deref());
@@ -304,6 +332,10 @@ impl Screen {
         let (columns, rows) = (self.term.columns(), self.term.screen_lines());
         let pending = self.heard.take_replies();
         let heard = self.heard.clone();
+        // What the stream said of the program is not in the image (a client fed it would act
+        // on a notification again) and the rebuild below re-reads the marks, which would count
+        // each of them a second time: it is put back after.
+        let status = self.tail.marks().status().clone();
         let (mut image, _) = image::encode(&mut self.term, &move || heard.title());
         // The modes `Term` drops are the stream's, not the terminal's: written here, from
         // what the stream said, and read back by the `feed` of the image below.
@@ -320,6 +352,7 @@ impl Screen {
         self.parser = Processor::new();
         self.tail = Tail::default();
         self.feed(&image);
+        self.tail.marks_mut().set_status(status);
         // The image holds no question, but whatever the rebuild said is not the
         // program's to hear; what was waiting before is.
         self.heard.take_replies();

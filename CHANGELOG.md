@@ -26,6 +26,12 @@ section is not released.
 
 ## [Unreleased]
 
+### Added
+
+- **`kablo_proto::program_status`** holds the rules for the records a program keeps in its terminal with `OSC 7501`
+  (what a report may say, how it is read, how long a record lives), so the relay and the terminal application read the
+  same bytes the same way.
+
 ### Changed
 
 - Release binaries are built on GitHub's machines, each Linux one natively on

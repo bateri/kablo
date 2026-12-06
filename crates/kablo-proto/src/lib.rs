@@ -9,7 +9,9 @@
 //! Beside the wire, [`install`] holds the rules a client shares for putting a
 //! kablo binary on a server: which target a server is, what the binary of a
 //! release is called and where it goes. [`tune`] holds the rule both ends of a
-//! stream share for how large its window is.
+//! stream share for how large its window is. [`program_status`] holds the rules
+//! for the records a program keeps in its terminal with `OSC 7501`: the relay's
+//! screen and the terminal application read the same bytes with the same rules.
 //!
 //! A connection is a [`hello`] handshake, then [`frame`]s. A frame is a header
 //! (kind, channel, session id, payload length) and a payload; the payload of
@@ -39,6 +41,7 @@ pub mod frame;
 pub mod hello;
 pub mod install;
 pub mod profile;
+pub mod program_status;
 pub mod session;
 pub mod sha256;
 pub mod tlv;
