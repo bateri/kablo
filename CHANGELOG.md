@@ -26,6 +26,12 @@ section is not released.
 
 ## [Unreleased]
 
+### Changed
+
+- Release binaries are built on GitHub's machines, each Linux one natively on
+  its own architecture, and the Linux ones carry GitHub's attestation of where
+  they were built: `gh attestation verify kablo-$v-$t -R bateri/kablo`.
+
 ## [0.12.1] - 2026-11-30
 
 ### Added

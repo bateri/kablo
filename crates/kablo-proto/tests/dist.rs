@@ -41,6 +41,34 @@ fn dist_builds_the_targets_clients_ask_for_in_the_order_they_are_listed() {
     assert_eq!(built, known);
 }
 
+/// A release's binaries are built on GitHub by `.github/workflows/dist.yml`, a
+/// runner for each Linux target and one for both macOS ones: its matrix names
+/// the targets `make dist` builds, each once, and its Rust is the Makefile's
+/// (the workflow reads `DIST_CI_RUST`, so the line has to be there).
+#[test]
+fn the_release_workflow_builds_the_targets_dist_builds() {
+    let makefile = std::fs::read_to_string(MAKEFILE).unwrap();
+    let root = std::path::Path::new(MAKEFILE).parent().unwrap();
+    let workflow = std::fs::read_to_string(root.join(".github/workflows/dist.yml")).unwrap();
+    let mut built: Vec<&str> = variable(&makefile, "DIST_LINUX_TARGETS")
+        .split_whitespace()
+        .chain(variable(&makefile, "DIST_MACOS_TARGETS").split_whitespace())
+        .collect();
+    let mut runners: Vec<&str> = workflow
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("release_targets:"))
+        .flat_map(str::split_whitespace)
+        .collect();
+    built.sort_unstable();
+    runners.sort_unstable();
+    assert_eq!(runners, built);
+    let rust = variable(&makefile, "DIST_CI_RUST");
+    assert!(
+        rust.split('.').count() == 3 && rust.split('.').all(|n| n.parse::<u32>().is_ok()),
+        "DIST_CI_RUST is an exact Rust version, not {rust:?}"
+    );
+}
+
 #[test]
 fn dist_names_a_binary_as_the_release_does() {
     let makefile = std::fs::read_to_string(MAKEFILE).unwrap();

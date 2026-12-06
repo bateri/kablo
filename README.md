@@ -45,7 +45,10 @@ mkdir -p ~/.local/bin && mv kablo-$v-$t ~/.local/bin/kablo
 ```
 
 `SHA256SUMS` lists every file of the release, and the `grep` picks the line of
-the one you downloaded. The release also carries this project's `LICENSE`
+the one you downloaded. A Linux binary also carries GitHub's attestation of
+where it was built (this repository's `.github/workflows/dist.yml`, from the
+release's commit): `gh attestation verify kablo-$v-$t -R bateri/kablo`.
+The release also carries this project's `LICENSE`
 and `THIRD-PARTY-LICENSES.txt`, the notice for the code inside the binary that
 asks to travel with copies of it.
 
@@ -68,17 +71,19 @@ from, `<version>-dev+<commit>` (and `.dirty-<digest>` for a working tree that is
 not that commit), in the file names and in what `kablo version` says; only
 `make release` names a build by its version alone, so two builds never share a
 name and a server's directory per version never holds two different files. It needs a Mac with Docker (the Linux binaries
-are static musl builds, made and tried in a container of their own
-architecture), a local `rustc` of the version named in
+are static musl builds, both made in a container of the machine's architecture
+and each tried in one of its own), a local `rustc` of the version named in
 `tools/linux/Dockerfile` (as for `make linux`), and rustup with both Apple
 targets installed in its `stable` toolchain (`rustup target add
 aarch64-apple-darwin x86_64-apple-darwin --toolchain stable`; Homebrew's Rust
 cannot add them). The macOS binaries are built by that toolchain, the Linux
-ones by the compiler in the image. `make release` runs every gate and then
-builds the same files with the macOS binaries signed and notarized
-(`make dist-signed`: a Developer ID Application identity in the keychain and
-a `notarytool` profile, `NOTARY_PROFILE`) into `target/release-<version>/`,
-and `make ship` publishes the
+ones by the compiler in the image. `make release` runs every gate, then has
+the files built on GitHub's machines (`make dist-ci`: `.github/workflows/dist.yml`
+builds each Linux binary natively on a runner of its architecture and both
+macOS ones on a Mac runner, and attests each), takes them when their
+attestations hold, signs and notarizes the macOS ones (a Developer ID
+Application identity in the keychain and a `notarytool` profile,
+`NOTARY_PROFILE`) and puts them in `target/release-<version>/`, and `make ship` publishes the
 result as a GitHub release; a version is released only if `CHANGELOG.md` has
 a section for it.
 

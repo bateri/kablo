@@ -1,6 +1,17 @@
 #!/bin/sh
-# The work of `make dist` (the Makefile says which targets, which names and
-# which toolchain; this is how). Run from the repository root.
+# The work of `make dist`, `make dist-build` and the end of `make dist-ci` (the
+# Makefile says which targets, which names and which toolchain; this is how).
+# Run from the repository root.
+#
+# DIST_STAGE says how much of it:
+#   all     `make dist`: build the four binaries on this machine, then finish.
+#   build   `make dist-build`: build DIST_TARGETS alone into dist/, look at each
+#           and run it where this machine can; no licenses, signing or sums.
+#           What each runner of .github/workflows/dist.yml does for a release.
+#   finish  the end of `make dist-ci`: take the four binaries from DIST_FROM
+#           (built and attested on GitHub, the attestations verified by
+#           tools/dist-ci.sh), look at them and run them here, sign and notarize
+#           the macOS ones, write the sums.
 #
 # dist/ is rebuilt from nothing and SHA256SUMS is written last, only when all
 # the binaries are there and each has been looked at, and run where this
@@ -23,6 +34,7 @@ set -eu
 : "${DIST_VERSION:?}" "${DIST_ID:?}" "${DIST_NAME:?}" "${DIST_SUMS:?}" "${DIST_IMAGE:?}" \
     "${DIST_DOCKERFILE:?}" "${DIST_TOOLCHAIN:?}" \
     "${DIST_LINUX_TARGETS:?}" "${DIST_MACOS_TARGETS:?}" "${DIST_LICENSES:?}"
+stage=${DIST_STAGE:-all}
 sign_id=${DIST_SIGN_ID:-}
 notary_profile=${DIST_NOTARY_PROFILE:-}
 
@@ -34,6 +46,14 @@ fail() {
 # The file name of the binary for target $1.
 name_of() {
     printf '%s\n' "$DIST_NAME" | sed "s/%/$1/"
+}
+
+# Whether word $1 is one of the words of $2.
+one_of() {
+    case " $2 " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 # The binaries are told the name they carry (DIST_ID: the version for a release, the
@@ -50,69 +70,117 @@ check_version() {
     esac
 }
 
+# Which targets this run builds or takes: a build names its own, the other
+# stages are about all four.
+case $stage in
+    all | finish) targets="$DIST_LINUX_TARGETS $DIST_MACOS_TARGETS" ;;
+    build)
+        targets=${DIST_TARGETS:-}
+        [ -n "$targets" ] || fail "a build names its targets (DIST_TARGETS)"
+        for target in $targets; do
+            one_of "$target" "$DIST_LINUX_TARGETS $DIST_MACOS_TARGETS" || fail "$target is not a target of the release"
+        done
+        [ -z "$sign_id$notary_profile" ] || fail "a build of some targets is not signed: that is the end of a whole one"
+        ;;
+    *) fail "no stage '$stage' (all, build or finish)" ;;
+esac
+linux_targets=""
+macos_targets=""
+for target in $targets; do
+    if one_of "$target" "$DIST_LINUX_TARGETS"; then
+        linux_targets="$linux_targets $target"
+    else
+        macos_targets="$macos_targets $target"
+    fi
+done
+
 [ -z "$notary_profile" ] || [ -n "$sign_id" ] || fail "notarizing needs signed binaries (DIST_SIGN_ID)"
 if [ -n "$sign_id" ]; then
     security find-identity -v -p codesigning | grep -qF "\"$sign_id\"" ||
         fail "there is no valid code-signing identity named '$sign_id' in the keychain (security find-identity -v -p codesigning)"
 fi
 
-# The macOS binaries come from the rustup toolchain: Homebrew's rustc cannot
-# add the standard library of a target. Look before building anything.
-[ "$(uname -s)" = Darwin ] || fail "the macOS binaries are built on a Mac"
-command -v rustup >/dev/null 2>&1 || fail "rustup is missing (the macOS targets need its toolchain: https://rustup.rs)"
-installed=$(rustup target list --installed --toolchain "$DIST_TOOLCHAIN") ||
-    fail "rustup has no toolchain '$DIST_TOOLCHAIN'"
-# The toolchain's own compiler, named: `rustup run` leaves a Homebrew rustc
-# that is earlier on PATH in front of it, and that one has no Apple targets
-# but its own.
-cargo=$(rustup which cargo --toolchain "$DIST_TOOLCHAIN")
-rustc=$(rustup which rustc --toolchain "$DIST_TOOLCHAIN")
-for target in $DIST_MACOS_TARGETS; do
-    printf '%s\n' "$installed" | grep -qx "$target" ||
-        fail "the '$DIST_TOOLCHAIN' toolchain has no standard library for $target; run: rustup target add $target --toolchain $DIST_TOOLCHAIN"
-done
-
-for file in $DIST_LICENSES; do
-    [ -s "$file" ] || fail "$file is missing or empty (it ships in dist/)"
-done
+# The macOS binaries are built by the rustup toolchain: Homebrew's rustc
+# cannot add the standard library of a target. Look before building anything.
+if [ "$stage" != finish ] && [ -n "$macos_targets" ]; then
+    [ "$(uname -s)" = Darwin ] || fail "the macOS binaries are built on a Mac"
+    command -v rustup >/dev/null 2>&1 || fail "rustup is missing (the macOS targets need its toolchain: https://rustup.rs)"
+    installed=$(rustup target list --installed --toolchain "$DIST_TOOLCHAIN") ||
+        fail "rustup has no toolchain '$DIST_TOOLCHAIN'"
+    # The toolchain's own compiler, named: `rustup run` leaves a Homebrew rustc
+    # that is earlier on PATH in front of it, and that one has no Apple targets
+    # but its own.
+    cargo=$(rustup which cargo --toolchain "$DIST_TOOLCHAIN")
+    rustc=$(rustup which rustc --toolchain "$DIST_TOOLCHAIN")
+    for target in $macos_targets; do
+        printf '%s\n' "$installed" | grep -qx "$target" ||
+            fail "the '$DIST_TOOLCHAIN' toolchain has no standard library for $target; run: rustup target add $target --toolchain $DIST_TOOLCHAIN"
+    done
+fi
+# What finish takes: exactly the four binaries, each a file, nothing else.
+if [ "$stage" = finish ]; then
+    from=${DIST_FROM:?finish takes the binaries from DIST_FROM}
+    expected=$(for target in $targets; do name_of "$target"; done | sort)
+    given=$(ls -A "$from" | sort)
+    [ "$given" = "$expected" ] || fail "$from does not hold exactly the four binaries of $DIST_ID: $(echo $given)"
+fi
+if [ "$stage" != build ]; then
+    for file in $DIST_LICENSES; do
+        [ -s "$file" ] || fail "$file is missing or empty (it ships in dist/)"
+    done
+fi
 
 rm -rf dist
 mkdir dist
-# shellcheck disable=SC2086 # the names are words on purpose
-cp $DIST_LICENSES dist/
+if [ "$stage" != build ]; then
+    # shellcheck disable=SC2086 # the names are words on purpose
+    cp $DIST_LICENSES dist/
+fi
 
-# Linux: static musl binaries, both built by one `cargo` in one container of
-# this machine's own architecture, from the image of `make linux` and in its
-# target directory (`target/linux`): same compiler, same flags, so a release
-# build `make linux` or `make e2e` already made is not made again. The other
-# architecture is cross-built there and linked by the toolchain's own rust-lld:
-# the musl targets bring their own C runtime and kablo has no C code, so no
-# other linker is needed. (It used to be built in an emulated container,
-# about four times slower and from nothing whenever the toolchain moved.)
-# Cargo's registry and git checkouts live in volumes, so nothing is fetched
-# again. Each binary is then looked at, and run in a container of its own
+# Linux: static musl binaries, built by one `cargo` in one container of this
+# machine's own architecture, from the image of `make linux` and in its target
+# directory (`target/linux`): same compiler, same flags, so a release build
+# `make linux` or `make e2e` already made is not made again. When both are
+# built here, the other architecture is cross-built and linked by the
+# toolchain's own rust-lld: the musl targets bring their own C runtime and kablo
+# has no C code, so no other linker is needed (it used to be built in an
+# emulated container, about four times slower). On GitHub each architecture is
+# built on a runner of its own, natively. Cargo's registry and git checkouts
+# live in volumes, so nothing is fetched again.
+if [ "$stage" != finish ] && [ -n "$linux_targets" ]; then
+    docker build -q -t "$DIST_IMAGE" -f "$DIST_DOCKERFILE" tools/linux >/dev/null
+    native=$(docker run --rm "$DIST_IMAGE" uname -m)
+    echo "==>$linux_targets, in a $native container"
+    builds=""
+    linkers=""
+    for target in $linux_targets; do
+        builds="$builds --target $target"
+        if [ "${target%%-*}" != "$native" ]; then
+            # rust-lld, and the build id the C compiler's linker writes by itself.
+            var=CARGO_TARGET_$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')
+            linkers="$linkers -e ${var}_LINKER=rust-lld -e ${var}_RUSTFLAGS=-Clink-arg=--build-id=sha1"
+        fi
+    done
+    # shellcheck disable=SC2086 # the flags are words on purpose
+    docker run --rm \
+        -v "$PWD":/w -v kablo-linux-cargo:/usr/local/cargo/registry -v kablo-linux-cargo-git:/usr/local/cargo/git \
+        -e CARGO_TARGET_DIR=/w/target/linux -e KABLO_BUILD_VERSION $linkers "$DIST_IMAGE" \
+        cargo build --release --locked -p kablo $builds
+    for target in $linux_targets; do
+        cp "target/linux/$target/release/kablo" "dist/$(name_of "$target")"
+    done
+fi
+if [ "$stage" = finish ]; then
+    for target in $targets; do
+        cp "$from/$(name_of "$target")" "dist/$(name_of "$target")"
+        chmod 755 "dist/$(name_of "$target")"
+    done
+fi
+
+# Each Linux binary is looked at, and run in a container of its own
 # architecture that holds nothing but the binary: the one that is not the
 # machine's runs emulated, which only has to start it.
-docker build -q -t "$DIST_IMAGE" -f "$DIST_DOCKERFILE" tools/linux >/dev/null
-native=$(docker run --rm "$DIST_IMAGE" uname -m)
-echo "==> $DIST_LINUX_TARGETS, in a $native container"
-builds=""
-linkers=""
-for target in $DIST_LINUX_TARGETS; do
-    builds="$builds --target $target"
-    if [ "${target%%-*}" != "$native" ]; then
-        # rust-lld, and the build id the C compiler's linker writes by itself.
-        var=CARGO_TARGET_$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')
-        linkers="$linkers -e ${var}_LINKER=rust-lld -e ${var}_RUSTFLAGS=-Clink-arg=--build-id=sha1"
-    fi
-done
-# shellcheck disable=SC2086 # the flags are words on purpose
-docker run --rm \
-    -v "$PWD":/w -v kablo-linux-cargo:/usr/local/cargo/registry -v kablo-linux-cargo-git:/usr/local/cargo/git \
-    -e CARGO_TARGET_DIR=/w/target/linux -e KABLO_BUILD_VERSION $linkers "$DIST_IMAGE" \
-    cargo build --release --locked -p kablo $builds
-
-for target in $DIST_LINUX_TARGETS; do
+for target in $linux_targets; do
     arch=${target%%-*}
     case $arch in
         x86_64) platform=linux/amd64 want='x86-64' ;;
@@ -120,9 +188,7 @@ for target in $DIST_LINUX_TARGETS; do
         *) fail "no container platform for $target" ;;
     esac
     name=$(name_of "$target")
-    cp "target/linux/$target/release/kablo" "dist/$name"
-
-    described=$(docker run --rm -v "$PWD/dist":/dist:ro "$DIST_IMAGE" file "/dist/$name")
+    described=$(file "dist/$name")
     echo "$described"
     case $described in
         *"statically linked"* | *"static-pie linked"*) ;;
@@ -147,17 +213,19 @@ done
 # that is not the one `make check` fills with Homebrew's. A binary is run when
 # this Mac can run its architecture (Rosetta for x86_64); otherwise it is only
 # looked at, and the line says so.
-for target in $DIST_MACOS_TARGETS; do
+for target in $macos_targets; do
     case $target in
         aarch64-*) arch=arm64 ;;
         x86_64-*) arch=x86_64 ;;
         *) fail "no architecture for $target" ;;
     esac
     name=$(name_of "$target")
-    echo "==> $target, with $("$rustc" --version)"
-    CARGO_TARGET_DIR=target/dist RUSTC="$rustc" \
-        "$cargo" build --release --locked -p kablo --target "$target"
-    cp "target/dist/$target/release/kablo" "dist/$name"
+    if [ "$stage" != finish ]; then
+        echo "==> $target, with $("$rustc" --version)"
+        CARGO_TARGET_DIR=target/dist RUSTC="$rustc" \
+            "$cargo" build --release --locked -p kablo --target "$target"
+        cp "target/dist/$target/release/kablo" "dist/$name"
+    fi
     if [ -n "$sign_id" ]; then
         # Over the linker's ad-hoc signature. What notarization asks for: a
         # Developer ID, the hardened runtime and a timestamp from Apple.
@@ -225,6 +293,11 @@ if [ -n "$notary_profile" ]; then
         echo "gatekeeper on this Mac, for now: $(spctl --assess --type execute --verbose=2 "dist/$name" 2>&1 | tr '\n' ' ')"
     done
     rm -rf "$work"
+fi
+
+if [ "$stage" = build ]; then
+    echo "==> dist/ holds the binaries of $targets (a build of some targets: no sums)"
+    exit 0
 fi
 
 # The sums, from inside dist/ so the names in the file are the names there.

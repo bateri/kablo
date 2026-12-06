@@ -3,7 +3,7 @@ CARGO ?= cargo
 # Prerequisite order is only guaranteed under serial make; under -j the promise
 # "cheapest gate first" breaks.
 .NOTPARALLEL:
-.PHONY: check fmt clippy test linux e2e dist dist-signed notices notices-check release-gate release publish ship
+.PHONY: check fmt clippy test linux e2e dist dist-build dist-signed dist-ci dist-fetch notices notices-check release-gate release publish ship
 
 # Definition of done. Homebrew rustc is not pinned (there is deliberately no
 # rust-toolchain.toml): the version is printed first so a clippy failure that
@@ -147,13 +147,14 @@ notices-check:
 # a build that did not finish.
 DIST_VERSION = $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 # What the files are named, and what `kablo version` says they are. A release is named by
-# its version alone (`release`, and `publish` and `ship` with it, which look for those
-# files). Any other `make dist` builds a development binary and names it
+# its version alone (`release`, `dist-ci` and `dist-fetch`, and `publish` and `ship`, which
+# look for those files; on GitHub, a run on the release branch passes DIST_RELEASE=1). Any
+# other `make dist` builds a development binary and names it
 # `<version>-dev+<commit>` (`tools/dev-suffix.sh`: a working tree that is not the commit
 # adds a digest of what differs), so that no two builds of a version share a name, which
 # is what a server's directory per version and a session's "which build am I" rest on.
-DIST_RELEASING = $(filter release release-gate publish ship,$(MAKECMDGOALS))
-DIST_SUFFIX = $(eval DIST_SUFFIX := $(if $(DIST_RELEASING),,$(shell sh tools/dev-suffix.sh)))$(DIST_SUFFIX)
+DIST_RELEASING = $(filter release release-gate dist-ci dist-fetch publish ship,$(MAKECMDGOALS))
+DIST_SUFFIX = $(eval DIST_SUFFIX := $(if $(DIST_RELEASING)$(DIST_RELEASE),,$(shell sh tools/dev-suffix.sh)))$(DIST_SUFFIX)
 DIST_ID = $(DIST_VERSION)$(DIST_SUFFIX)
 DIST_LINUX_TARGETS = x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 DIST_MACOS_TARGETS = aarch64-apple-darwin x86_64-apple-darwin
@@ -171,6 +172,17 @@ dist: notices-check
 	@$(call match_rust,dist)
 	@$(call need_docker,dist)
 	$(DIST_ENV) tools/dist.sh
+
+# One runner's part of a release built on GitHub (.github/workflows/dist.yml): the targets
+# TARGETS names, built and run on this machine into dist/, with no licenses, signing or sums
+# (`dist-ci` finishes the four). A Linux target needs Docker and the image's Rust here.
+dist-build:
+	@test -n '$(TARGETS)' || { echo "dist-build: name the targets (TARGETS=\"...\")"; exit 1; }
+ifneq (,$(filter $(DIST_LINUX_TARGETS),$(TARGETS)))
+	@$(call match_rust,dist-build)
+	@$(call need_docker,dist-build)
+endif
+	$(DIST_ENV) DIST_STAGE=build DIST_TARGETS='$(TARGETS)' tools/dist.sh
 
 # The same files, with the macOS binaries signed and notarized: what a release
 # ships, so that a Mac opens them without a prompt. Signing is with a
@@ -190,6 +202,34 @@ dist-signed: notices-check
 	@$(call need_docker,dist-signed)
 	$(DIST_ENV) DIST_SIGN_ID='$(SIGN_ID)' DIST_NOTARY_PROFILE='$(NOTARY_PROFILE)' tools/dist.sh
 
+# A release's binaries, built on GitHub's machines (.github/workflows/dist.yml): each Linux
+# one on a runner of its own architecture, natively, in the image of `make linux`; both macOS
+# ones on a Mac runner by Rust $(DIST_CI_RUST). Each is built from nothing, run where it was
+# built and attested as built by that workflow from that commit, on the release branch.
+# `dist-ci` pushes the release commit to release/v<version>, which starts the workflow, waits
+# for it, and takes its files when their attestations hold (tools/dist-ci.sh); `dist-fetch`
+# takes those of the newest green run of COMMIT (HEAD) again. Both then finish here what only
+# this Mac can: the files are looked at and run again, the macOS ones signed and notarized
+# (signing rewrites them, so what ships of those two is what Apple's ticket covers, not byte for
+# byte what was attested), and the sums written. The builds leave this machine: what stays here
+# is the signing identity. Steps of a release: run on the maintainer's word.
+DIST_CI_RUST = 1.99.1
+DIST_CI_FILES = target/dist-ci
+DIST_FINISH = $(DIST_ENV) DIST_STAGE=finish DIST_FROM=$(DIST_CI_FILES) \
+	DIST_SIGN_ID='$(SIGN_ID)' DIST_NOTARY_PROFILE='$(NOTARY_PROFILE)' tools/dist.sh
+
+dist-ci: notices-check
+	@test -n '$(SIGN_ID)' || { echo "dist-ci: there is no Developer ID Application identity in the keychain (security find-identity -v -p codesigning), and the macOS binaries of a release are signed"; exit 1; }
+	@$(call need_docker,dist-ci)
+	tools/dist-ci.sh release $(DIST_VERSION) $(DIST_CI_FILES)
+	$(DIST_FINISH)
+
+dist-fetch: notices-check
+	@test -n '$(SIGN_ID)' || { echo "dist-fetch: there is no Developer ID Application identity in the keychain (security find-identity -v -p codesigning), and the macOS binaries of a release are signed"; exit 1; }
+	@$(call need_docker,dist-fetch)
+	tools/dist-ci.sh fetch $(DIST_VERSION) $(DIST_CI_FILES) $(COMMIT)
+	$(DIST_FINISH)
+
 # Publishing a version is one command, on this Mac:
 #
 #   make ship      release + push main + publish, end to end
@@ -197,11 +237,12 @@ dist-signed: notices-check
 # Its two halves also run alone, because the split is the point: what a
 # release carries is tried on this Mac before it is opened to everyone.
 #
-#   make release   the gates, then the files -> $(RELEASE_DIR); nothing leaves
-#                  the machine
+#   make release   the gates, then the files -> $(RELEASE_DIR); the commit goes
+#                  to GitHub on release/v<version>, where the binaries are built
+#                  (`dist-ci`), and nothing else leaves the machine
 #   make publish   tags the commit `release` built as v<version>, pushes the
 #                  tag and opens the GitHub release with the files and the
-#                  note (`gh`)
+#                  note (`gh`), then deletes release/v<version>
 #
 # **Gates first, the build after** (`release-gate` is cheap and the build
 # takes a long time): the version has to come from a known commit — the tree
@@ -213,8 +254,10 @@ dist-signed: notices-check
 # `VERSION=`.
 #
 # Then every gate the project has, none skipped: the notice is current
-# (cheap), `check`, `linux`, `e2e`, `dist-signed` (the build, with the macOS
-# binaries signed and notarized). Without Docker `linux` and `e2e` print SKIPPED and exit 2, which in
+# (cheap), `check`, `linux`, `e2e`, then the build: `dist-ci` (on GitHub, the
+# macOS binaries signed and notarized here). `make release RELEASE_DIST=dist-signed`
+# builds the four here instead, as releases did before the workflow; it stays
+# until a release has gone out the new way. Without Docker `linux` and `e2e` print SKIPPED and exit 2, which in
 # a release is a stop, not an allowed gap. The tree must be as clean at the
 # end as at the start (a gate that rewrites Cargo.lock means the binaries are
 # not the commit's) and HEAD the same commit; only then `release` writes that
@@ -261,7 +304,9 @@ release-gate:
 	grep -q '[^[:space:]]' $(RELEASE_NOTES) || { rm -rf $(RELEASE_DIR); echo "release: CHANGELOG.md has no '## [$(DIST_VERSION)]' section or it is empty (turn Unreleased into the version)"; exit 1; }
 	git rev-parse HEAD >$(RELEASE_DIR)/.gate
 
-release: release-gate notices-check check linux e2e dist-signed
+RELEASE_DIST ?= dist-ci
+
+release: release-gate notices-check check linux e2e $(RELEASE_DIST)
 	@test -z "$$(git status --porcelain)" && test "$$(git rev-parse HEAD)" = "$$(cat $(RELEASE_DIR)/.gate)" || { echo "release: the tree or HEAD changed while the gates ran, so the binaries are not of one known commit"; exit 1; }
 	cp $(addprefix dist/,$(RELEASE_FILES)) $(RELEASE_DIR)/
 	@$(call check_release_sums,release)
@@ -285,6 +330,7 @@ publish:
 		--repo '$(REPO)' --verify-tag --latest --title 'kablo $(DIST_VERSION)' --notes-file $(RELEASE_NOTES) \
 		|| { echo "publish: the release was not completed and the tag is on origin. Remove what exists and start again: gh release delete $(RELEASE_TAG) --repo $(REPO) --cleanup-tag (if no release was created: git push origin :refs/tags/$(RELEASE_TAG)), then git tag -d $(RELEASE_TAG), then make publish"; exit 1; }
 	@echo "publish: $(RELEASE_TAG) — https://github.com/$(REPO)/releases/tag/$(RELEASE_TAG)"
+	-@git push -q origin --delete release/$(RELEASE_TAG) 2>/dev/null
 
 # Stops on a branch other than main BEFORE the gates, not after: `publish`
 # wants the commit on origin/main and only main is pushed here.
