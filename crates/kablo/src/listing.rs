@@ -11,7 +11,7 @@
 
 use std::fmt::Write as _;
 
-use kablo_proto::v1::{Exit, State, Status};
+use kablo_proto::v1::{Exit, State, Status, StatusRecord};
 
 /// The state as a word: `running`, `ended`, `broken`, or `unknown(N)` for a
 /// number this build has no name for.
@@ -204,6 +204,42 @@ fn json_optional(out: &mut String, bytes: Option<&[u8]>) {
     }
 }
 
+/// The records of a program's status as a JSON array, with the names of the fields of the
+/// protocol (and `since`, which is when the record came into its state). A time the relay
+/// does not know is `null`.
+fn json_records(out: &mut String, records: &[StatusRecord]) {
+    out.push('[');
+    for (i, record) in records.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"id\":");
+        json_string(out, record.id.as_bytes());
+        out.push_str(",\"state\":");
+        json_string(out, record.state.as_bytes());
+        out.push_str(",\"kind\":");
+        json_optional(out, record.kind.as_deref().map(str::as_bytes));
+        out.push_str(",\"progress\":");
+        json_number(out, record.progress.map(u64::from));
+        out.push_str(",\"app\":");
+        json_optional(out, record.app.as_deref().map(str::as_bytes));
+        out.push_str(",\"effective_app\":");
+        json_optional(out, record.effective_app.as_deref().map(str::as_bytes));
+        out.push_str(",\"title\":");
+        json_optional(out, record.title.as_deref().map(str::as_bytes));
+        out.push_str(",\"msg\":");
+        json_optional(out, record.msg.as_deref().map(str::as_bytes));
+        out.push_str(",\"updated_at\":");
+        json_number(out, record.updated_at);
+        out.push_str(",\"since\":");
+        json_number(out, record.since);
+        out.push_str(",\"owner\":");
+        json_optional(out, record.owner.as_deref());
+        out.push('}');
+    }
+    out.push(']');
+}
+
 /// The sessions as a JSON array, one object per line.
 pub fn json(statuses: &[Status]) -> String {
     let mut out = String::from("[");
@@ -277,6 +313,23 @@ pub fn json(statuses: &[Status]) -> String {
                 );
             }
             out.push(']');
+        }
+        // What the program says of itself (see `kablo_proto::v1::Activity`): the title it set
+        // for the terminal, and its status records, `null` when the relay does not know them
+        // (it is from before they were kept, or took the place of one that told it nothing and
+        // no program has reported since) and `[]` when it knows there are none.
+        let activity = status.activity.as_ref();
+        out.push_str(",\"title\":");
+        json_optional(
+            &mut out,
+            activity
+                .and_then(|activity| activity.title.as_deref())
+                .map(str::as_bytes),
+        );
+        out.push_str(",\"status\":");
+        match activity.and_then(|activity| activity.records.as_ref()) {
+            None => out.push_str("null"),
+            Some(records) => json_records(&mut out, records),
         }
         out.push('}');
     }
@@ -411,13 +464,15 @@ mod tests {
         let text = json(&[s.clone()]);
         assert!(text.contains("\"clients\":2,"), "{text}");
         assert!(
-            text.ends_with("\"clients_named\":[\"Mac\\\"Book\",\"\"]}\n]\n"),
+            text.ends_with(
+                "\"clients_named\":[\"Mac\\\"Book\",\"\"],\"title\":null,\"status\":null}\n]\n"
+            ),
             "{text}"
         );
         // Nobody attached, and a relay that names them: an empty list.
         s.clients = 0;
         s.clients_named.clear();
-        assert!(json(&[s]).ends_with("\"clients_named\":[]}\n]\n"));
+        assert!(json(&[s]).ends_with("\"clients_named\":[],\"title\":null,\"status\":null}\n]\n"));
     }
 
     #[test]
@@ -473,7 +528,7 @@ mod tests {
                 "\"version\":\"0.1.0\",\"warden_version\":\"0.1.0\",\
                  \"secret\":false,\"label\":null,\
                  \"started\":null,\"front_started\":null,\"front_is_own\":null,\
-                 \"output_at\":null}"
+                 \"output_at\":null,\"title\":null,\"status\":null}"
             ),
             "{text}"
         );
@@ -497,12 +552,61 @@ mod tests {
         timed.output_at = Some(1_760_009_000);
         assert!(json(&[timed.clone()]).contains(
             "\"started\":1760000000,\"front_started\":1760007260,\
-             \"front_is_own\":false,\"output_at\":1760009000}"
+             \"front_is_own\":false,\"output_at\":1760009000,"
         ));
         timed.front_is_own = Some(true);
         assert!(json(&[timed]).contains("\"front_is_own\":true,"));
         assert!(text.ends_with("}\n]\n"), "{text}");
         assert_eq!(text.matches("{\"id\"").count(), 2);
+    }
+
+    #[test]
+    fn the_json_says_the_records_of_the_program_and_whether_they_are_known() {
+        use kablo_proto::v1::Activity;
+        // A relay from before the records, and one that does not know them: `null`. One that
+        // knows there are none: an empty list.
+        let mut s = status("a");
+        assert!(json(&[s.clone()]).ends_with("\"title\":null,\"status\":null}\n]\n"));
+        s.activity = Some(Activity::default());
+        assert!(json(&[s.clone()]).ends_with("\"title\":null,\"status\":null}\n]\n"));
+        s.activity = Some({
+            let mut a = Activity::default();
+            a.records = Some(Vec::new());
+            a.title = Some("zsh \"x\"".into());
+            a
+        });
+        assert!(
+            json(&[s.clone()]).ends_with("\"title\":\"zsh \\\"x\\\"\",\"status\":[]}\n]\n"),
+            "{}",
+            json(&[s.clone()])
+        );
+        // The protocol's names, the ones the relay does not know as `null`.
+        let mut root = StatusRecord::new("", "working");
+        root.progress = Some(40);
+        root.app = Some("claude".into());
+        root.effective_app = Some("claude".into());
+        root.updated_at = Some(1_760_010_000);
+        root.owner = Some(b"claude".to_vec());
+        let mut build = StatusRecord::new("build", "blocked");
+        build.title = Some("Run?".into());
+        build.msg = Some("a\nb".into());
+        s.activity = Some({
+            let mut a = Activity::default();
+            a.records = Some(vec![root, build]);
+            a
+        });
+        let text = json(&[s]);
+        assert!(
+            text.contains(
+                "\"status\":[{\"id\":\"\",\"state\":\"working\",\"kind\":null,\"progress\":40,\
+                 \"app\":\"claude\",\"effective_app\":\"claude\",\"title\":null,\"msg\":null,\
+                 \"updated_at\":1760010000,\"since\":null,\"owner\":\"claude\"},\
+                 {\"id\":\"build\",\"state\":\"blocked\",\"kind\":null,\"progress\":null,\
+                 \"app\":null,\"effective_app\":null,\"title\":\"Run?\",\"msg\":\"a\\nb\",\
+                 \"updated_at\":null,\"since\":null,\"owner\":null}]}"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

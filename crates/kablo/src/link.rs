@@ -124,6 +124,9 @@ pub struct Link {
     /// A `wait` was sent and the program's end has not come; asked again by the
     /// next connection.
     waiting: bool,
+    /// A `watch` was sent and the program's end has not come; asked again by the next
+    /// connection (which is told how the terminal is then, as the first was).
+    watching: bool,
     /// `ping`s that name the session, sent and not answered: they confirm what
     /// was written before them, and a connection that ends before they come back
     /// cannot say whether it was.
@@ -164,6 +167,7 @@ impl Link {
                 status_pending: 0,
                 reads: VecDeque::new(),
                 waiting: false,
+                watching: false,
                 pings: 0,
                 typed: false,
                 reconnects: 0,
@@ -284,6 +288,7 @@ impl Link {
             Message::Status => self.status_pending += 1,
             Message::Read(capture) => self.reads.push_back(*capture),
             Message::Wait => self.waiting = true,
+            Message::Watch => self.watching = true,
             Message::Ping(_) => {
                 self.pings += 1;
                 self.typed = false;
@@ -448,6 +453,7 @@ impl Link {
                 Message::Ended(_) => {
                     self.finished = true;
                     self.waiting = false;
+                    self.watching = false;
                 }
                 Message::StatusReply(_) => {
                     self.status_pending = self.status_pending.saturating_sub(1);
@@ -480,6 +486,7 @@ impl Link {
             || !self.reads.is_empty()
             || self.pings > 0
             || self.waiting
+            || self.watching
     }
 
     /// Time has passed.
@@ -565,6 +572,9 @@ impl Link {
                 if self.waiting {
                     peer.queue(&Packet::about(self.id.clone(), Message::Wait));
                 }
+                if self.watching {
+                    peer.queue(&Packet::about(self.id.clone(), Message::Watch));
+                }
                 for packet in std::mem::take(&mut self.parked) {
                     peer.queue(&packet);
                 }
@@ -619,6 +629,7 @@ fn remembered(message: &Message) -> bool {
             | Message::Status
             | Message::Read(_)
             | Message::Wait
+            | Message::Watch
     )
 }
 

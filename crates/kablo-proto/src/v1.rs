@@ -67,6 +67,9 @@ pub mod kind {
     pub const FORGET: u8 = 0x12;
     /// `drop_input`: drop the input the program has not read.
     pub const DROP_INPUT: u8 = 0x13;
+    /// `watch`: ask to be told of every change in what the terminal is doing, and
+    /// of the program's end, from a connection that is not attached.
+    pub const WATCH: u8 = 0x14;
     /// `attached`: the answer to `attach`.
     pub const ATTACHED: u8 = 0x81;
     /// `output`: bytes from the program.
@@ -117,6 +120,7 @@ pub fn kind_name(kind: u8) -> &'static str {
         kind::WRITE => "write",
         kind::READ => "read",
         kind::WAIT => "wait",
+        kind::WATCH => "watch",
         kind::LABEL => "label",
         kind::FORGET => "forget",
         kind::DROP_INPUT => "drop_input",
@@ -1022,6 +1026,9 @@ pub struct Status {
     /// whole seconds. `None` before it has read any: a relay that has not
     /// heard from the program since it started, or one from before the key.
     pub output_at: Option<u64>,
+    /// What the terminal's stream says of the program that runs in it (see [`Activity`]);
+    /// `None` from a relay from before the key.
+    pub activity: Option<Activity>,
 }
 
 mod status_key {
@@ -1047,6 +1054,7 @@ mod status_key {
     pub const OUTPUT_AT: u16 = 20;
     /// Repeated: one entry per attached client, empty for one with no name.
     pub const CLIENT_NAME: u16 = 21;
+    pub const ACTIVITY: u16 = 22;
 }
 
 impl Status {
@@ -1074,6 +1082,7 @@ impl Status {
             front_started: None,
             front_is_own: None,
             output_at: None,
+            activity: None,
         }
     }
 
@@ -1135,6 +1144,9 @@ impl Status {
         for name in &self.clients_named {
             let name = name.as_ref().map_or("", ClientName::as_str);
             w.put(status_key::CLIENT_NAME, name.as_bytes());
+        }
+        if let Some(activity) = &self.activity {
+            w.put(status_key::ACTIVITY, &activity.to_block());
         }
         w.finish()
     }
@@ -1201,6 +1213,7 @@ impl Status {
                         .clients_named
                         .push(ClientName::from_bytes(value, "status client name")?)
                 }
+                status_key::ACTIVITY => status.activity = Some(Activity::from_block(value)?),
                 _ => {}
             }
         }
@@ -1241,6 +1254,21 @@ pub struct TerminalState {
     /// target). Absent when they asked for none, which says nothing of the port
     /// ssh will use: its configuration decides. Absent for mosh.
     pub remote_port: Option<u16>,
+    /// What the program says of itself through the terminal's stream (see
+    /// [`Activity`]). `None` from a relay from before the key; the one the terminal of a
+    /// program that has ended says has none either.
+    pub activity: Option<Activity>,
+    /// The terminal's size (as [`Status::size`]). Absent when it could not be read.
+    pub size: Option<Size>,
+    /// The session's label (as [`Status::label`]).
+    pub label: Option<String>,
+    /// When the session's own program started (as [`Status::started`]).
+    pub started: Option<u64>,
+    /// When the program in the foreground started (as [`Status::front_started`]).
+    pub front_started: Option<u64>,
+    /// Whether the program in the foreground is the session's own (as
+    /// [`Status::front_is_own`]).
+    pub front_is_own: Option<bool>,
 }
 
 mod state_key {
@@ -1249,6 +1277,12 @@ mod state_key {
     pub const SECRET: u16 = 3;
     pub const REMOTE: u16 = 4;
     pub const REMOTE_PORT: u16 = 5;
+    pub const ACTIVITY: u16 = 6;
+    pub const SIZE: u16 = 7;
+    pub const LABEL: u16 = 8;
+    pub const STARTED: u16 = 9;
+    pub const FRONT_STARTED: u16 = 10;
+    pub const FRONT_IS_OWN: u16 = 11;
 }
 
 impl TerminalState {
@@ -1271,6 +1305,26 @@ impl TerminalState {
         if let Some(port) = self.remote_port {
             w.put_u16(state_key::REMOTE_PORT, port);
         }
+        if let Some(activity) = &self.activity {
+            w.put(state_key::ACTIVITY, &activity.to_block());
+        }
+        if let Some(size) = self.size {
+            let mut bytes = Vec::with_capacity(Size::LEN);
+            size.write(&mut bytes);
+            w.put(state_key::SIZE, &bytes);
+        }
+        if let Some(label) = self.label.as_ref().filter(|label| !label.is_empty()) {
+            w.put(state_key::LABEL, label.as_bytes());
+        }
+        if let Some(at) = self.started {
+            w.put_u64(state_key::STARTED, at);
+        }
+        if let Some(at) = self.front_started {
+            w.put_u64(state_key::FRONT_STARTED, at);
+        }
+        if let Some(own) = self.front_is_own {
+            w.put_u8(state_key::FRONT_IS_OWN, u8::from(own));
+        }
         w.finish()
     }
 
@@ -1288,12 +1342,353 @@ impl TerminalState {
                 state_key::REMOTE_PORT => {
                     state.remote_port = Some(tlv::read_u16(value, "state remote port")?)
                 }
+                state_key::ACTIVITY => state.activity = Some(Activity::from_block(value)?),
+                state_key::SIZE => {
+                    state.size = Some(Size::read(&mut Fields::new(value, "state size"))?)
+                }
+                state_key::LABEL => {
+                    state.label =
+                        Some(tlv::read_text(value, "state label")?).filter(|l| !l.is_empty())
+                }
+                state_key::STARTED => state.started = Some(tlv::read_u64(value, "state started")?),
+                state_key::FRONT_STARTED => {
+                    state.front_started = Some(tlv::read_u64(value, "state front started")?)
+                }
+                state_key::FRONT_IS_OWN => {
+                    state.front_is_own = Some(tlv::read_u8(value, "state front is own")? & 1 != 0)
+                }
                 _ => {}
             }
         }
         Ok(state)
     }
 }
+
+/// The most bytes of records an [`Activity`] says: what is left out is the records that
+/// come after the ones that fit, in the order the relay keeps them. A program's records
+/// are at most 256 of about 2.5 KiB, which would be most of a frame (and a `list` has a
+/// frame for every session); no honest program comes near this.
+pub const MAX_ACTIVITY_RECORDS: usize = 64 * 1024;
+
+/// One record of the status a program keeps for its terminal (`OSC 7501`), as the relay
+/// says it. The fields are the protocol's own, as text: a reader that does not know a state
+/// or a kind shows or skips it, it does not fail on it.
+///
+/// Not exhaustive, so that a field can be added without breaking whoever builds one: start
+/// from [`StatusRecord::new`] and set the fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StatusRecord {
+    /// What the program called the record: empty for the one of the program itself.
+    pub id: String,
+    /// `working`, `blocked`, `done`, `failed`, `idle`, or one a newer relay knows.
+    pub state: String,
+    /// What kind of work the record is for, when the program said.
+    pub kind: Option<String>,
+    /// How far along it is, in percent.
+    pub progress: Option<u8>,
+    /// The program that reported it, as it said.
+    pub app: Option<String>,
+    /// The program the record is for: `app`, or the one of the record it hangs under.
+    pub effective_app: Option<String>,
+    /// A line for a person.
+    pub title: Option<String>,
+    /// More words for a person.
+    pub msg: Option<String>,
+    /// When it was last reported, in seconds since the Unix epoch of the clock of the machine
+    /// the session is on. Absent for a record that was there before the relay that says it
+    /// started (a takeover): the relay does not know when.
+    pub updated_at: Option<u64>,
+    /// When the record came into the state it is in, on the same clock; absent as
+    /// `updated_at` is.
+    pub since: Option<u64>,
+    /// The name of the program in the foreground of the terminal when the record was last
+    /// reported: whose report it is.
+    pub owner: Option<Vec<u8>>,
+}
+
+mod record_key {
+    pub const ID: u16 = 1;
+    pub const STATE: u16 = 2;
+    pub const KIND: u16 = 3;
+    pub const PROGRESS: u16 = 4;
+    pub const APP: u16 = 5;
+    pub const EFFECTIVE_APP: u16 = 6;
+    pub const TITLE: u16 = 7;
+    pub const MSG: u16 = 8;
+    pub const UPDATED_AT: u16 = 9;
+    pub const SINCE: u16 = 10;
+    pub const OWNER: u16 = 11;
+}
+
+impl StatusRecord {
+    /// A record with an id and a state, and nothing else.
+    pub fn new(id: &str, state: &str) -> StatusRecord {
+        StatusRecord {
+            id: id.to_owned(),
+            state: state.to_owned(),
+            kind: None,
+            progress: None,
+            app: None,
+            effective_app: None,
+            title: None,
+            msg: None,
+            updated_at: None,
+            since: None,
+            owner: None,
+        }
+    }
+
+    /// The wire form, a [`tlv`] block with the keys in ascending order.
+    pub fn to_block(&self) -> Vec<u8> {
+        let mut w = tlv::Writer::new();
+        w.put(record_key::ID, self.id.as_bytes());
+        w.put(record_key::STATE, self.state.as_bytes());
+        if let Some(kind) = &self.kind {
+            w.put(record_key::KIND, kind.as_bytes());
+        }
+        if let Some(progress) = self.progress {
+            w.put_u8(record_key::PROGRESS, progress);
+        }
+        if let Some(app) = &self.app {
+            w.put(record_key::APP, app.as_bytes());
+        }
+        if let Some(app) = &self.effective_app {
+            w.put(record_key::EFFECTIVE_APP, app.as_bytes());
+        }
+        if let Some(title) = &self.title {
+            w.put(record_key::TITLE, title.as_bytes());
+        }
+        if let Some(msg) = &self.msg {
+            w.put(record_key::MSG, msg.as_bytes());
+        }
+        if let Some(at) = self.updated_at {
+            w.put_u64(record_key::UPDATED_AT, at);
+        }
+        if let Some(at) = self.since {
+            w.put_u64(record_key::SINCE, at);
+        }
+        if let Some(owner) = &self.owner {
+            w.put(record_key::OWNER, owner);
+        }
+        w.finish()
+    }
+
+    /// Reads the wire form; a key that is unknown is skipped, and a record has no more than
+    /// the keys it has.
+    pub fn from_block(block: &[u8]) -> Result<StatusRecord> {
+        let mut record = StatusRecord::new("", "");
+        for entry in tlv::entries(block) {
+            let (key, value) = entry?;
+            match key {
+                record_key::ID => record.id = tlv::read_text(value, "record id")?,
+                record_key::STATE => record.state = tlv::read_text(value, "record state")?,
+                record_key::KIND => record.kind = Some(tlv::read_text(value, "record kind")?),
+                record_key::PROGRESS => {
+                    record.progress = Some(tlv::read_u8(value, "record progress")?)
+                }
+                record_key::APP => record.app = Some(tlv::read_text(value, "record app")?),
+                record_key::EFFECTIVE_APP => {
+                    record.effective_app = Some(tlv::read_text(value, "record effective app")?)
+                }
+                record_key::TITLE => record.title = Some(tlv::read_text(value, "record title")?),
+                record_key::MSG => record.msg = Some(tlv::read_text(value, "record msg")?),
+                record_key::UPDATED_AT => {
+                    record.updated_at = Some(tlv::read_u64(value, "record updated at")?)
+                }
+                record_key::SINCE => record.since = Some(tlv::read_u64(value, "record since")?),
+                record_key::OWNER => record.owner = Some(value.to_vec()),
+                _ => {}
+            }
+        }
+        Ok(record)
+    }
+}
+
+/// A notification a program asked for (`OSC 9`, `OSC 777`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Notice {
+    /// The title (`OSC 777` has one, `OSC 9` has none).
+    pub title: Option<String>,
+    /// What it says.
+    pub body: String,
+}
+
+impl Notice {
+    /// A notification with the words it says.
+    pub fn new(title: Option<&str>, body: &str) -> Notice {
+        Notice {
+            title: title.map(str::to_owned),
+            body: body.to_owned(),
+        }
+    }
+
+    fn to_block(&self) -> Vec<u8> {
+        let mut w = tlv::Writer::new();
+        if let Some(title) = &self.title {
+            w.put(1, title.as_bytes());
+        }
+        w.put(2, self.body.as_bytes());
+        w.finish()
+    }
+
+    fn from_block(block: &[u8]) -> Result<Notice> {
+        let mut notice = Notice {
+            title: None,
+            body: String::new(),
+        };
+        for entry in tlv::entries(block) {
+            let (key, value) = entry?;
+            match key {
+                1 => notice.title = Some(tlv::read_text(value, "notice title")?),
+                2 => notice.body = tlv::read_text(value, "notice body")?,
+                _ => {}
+            }
+        }
+        Ok(notice)
+    }
+}
+
+/// What the terminal's stream says of the program that runs in it, as the relay keeps it
+/// (the payload of the `activity` key of [`TerminalState`] and of [`Status`]). It is always
+/// the whole of it: a field that is absent now is nothing now, not "as before".
+///
+/// The counters only grow, and are the way to tell that something happened between two
+/// looks; what a counter counted last is in the field after it. A reader that sees one for
+/// the first time takes it as the base: what it counted before is not an event of the reader's.
+///
+/// Not exhaustive, so that a field can be added without breaking whoever builds one: start
+/// from `Activity::default()` and set the fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Activity {
+    /// The records the program keeps. `None`: the relay does not know them (it took the
+    /// place of another that told it nothing, and no program has reported since); `Some` of
+    /// nothing: it knows, and there are none. The relay says a record only once it knows its
+    /// state, and a record of a program that reported before the relay began carries no
+    /// times.
+    pub records: Option<Vec<StatusRecord>>,
+    /// The title the program set for the terminal, as it set it (clipped to a bound).
+    pub title: Option<String>,
+    /// A command is running: the shell said it started and has not said it ended. Written
+    /// only when set.
+    pub command_running: bool,
+    /// How many times the terminal rang.
+    pub bells: u64,
+    /// How many notifications programs asked for.
+    pub notices: u64,
+    /// The last of them.
+    pub notice: Option<Notice>,
+    /// How many commands ended.
+    pub ended: u64,
+    /// The exit code the last command that ended reported, when it did.
+    pub exit: Option<i32>,
+}
+
+mod activity_key {
+    /// A block of [`super::StatusRecord`]s, each under key 1: present, even when empty,
+    /// when the records are known.
+    pub const RECORDS: u16 = 1;
+    pub const TITLE: u16 = 2;
+    pub const COMMAND_RUNNING: u16 = 3;
+    pub const BELLS: u16 = 4;
+    pub const NOTICES: u16 = 5;
+    pub const NOTICE: u16 = 6;
+    pub const ENDED: u16 = 7;
+    pub const EXIT: u16 = 8;
+    /// One record, inside the records.
+    pub const RECORD: u16 = 1;
+}
+
+impl Activity {
+    /// The wire form, a [`tlv`] block with the keys in ascending order; a field with nothing
+    /// to say is not written, but for the records, which are written when they are known.
+    /// Records are written while they fit [`MAX_ACTIVITY_RECORDS`].
+    pub fn to_block(&self) -> Vec<u8> {
+        let mut w = tlv::Writer::new();
+        if let Some(records) = &self.records {
+            let mut inner = tlv::Writer::new();
+            let mut size = 0;
+            for record in records {
+                let block = record.to_block();
+                size += block.len() + tlv::ENTRY_HEADER_LEN;
+                if size > MAX_ACTIVITY_RECORDS {
+                    break;
+                }
+                inner.put(activity_key::RECORD, &block);
+            }
+            w.put(activity_key::RECORDS, &inner.finish());
+        }
+        if let Some(title) = &self.title {
+            w.put(activity_key::TITLE, title.as_bytes());
+        }
+        if self.command_running {
+            w.put_u8(activity_key::COMMAND_RUNNING, 1);
+        }
+        if self.bells > 0 {
+            w.put_u64(activity_key::BELLS, self.bells);
+        }
+        if self.notices > 0 {
+            w.put_u64(activity_key::NOTICES, self.notices);
+        }
+        if let Some(notice) = &self.notice {
+            w.put(activity_key::NOTICE, &notice.to_block());
+        }
+        if self.ended > 0 {
+            w.put_u64(activity_key::ENDED, self.ended);
+        }
+        if let Some(code) = self.exit {
+            w.put_u32(activity_key::EXIT, u32::from_be_bytes(code.to_be_bytes()));
+        }
+        w.finish()
+    }
+
+    /// Reads the wire form; a key that is unknown is skipped.
+    pub fn from_block(block: &[u8]) -> Result<Activity> {
+        let mut activity = Activity::default();
+        for entry in tlv::entries(block) {
+            let (key, value) = entry?;
+            match key {
+                activity_key::RECORDS => {
+                    let mut records = Vec::new();
+                    for entry in tlv::entries(value) {
+                        let (key, value) = entry?;
+                        if key == activity_key::RECORD {
+                            if records.len() == MAX_ACTIVITY_COUNT {
+                                return Err(Error::Malformed("activity records"));
+                            }
+                            records.push(StatusRecord::from_block(value)?);
+                        }
+                    }
+                    activity.records = Some(records);
+                }
+                activity_key::TITLE => {
+                    activity.title = Some(tlv::read_text(value, "activity title")?)
+                }
+                activity_key::COMMAND_RUNNING => {
+                    activity.command_running =
+                        tlv::read_u8(value, "activity command running")? & 1 != 0
+                }
+                activity_key::BELLS => activity.bells = tlv::read_u64(value, "activity bells")?,
+                activity_key::NOTICES => {
+                    activity.notices = tlv::read_u64(value, "activity notices")?
+                }
+                activity_key::NOTICE => activity.notice = Some(Notice::from_block(value)?),
+                activity_key::ENDED => activity.ended = tlv::read_u64(value, "activity ended")?,
+                activity_key::EXIT => {
+                    let raw = tlv::read_u32(value, "activity exit")?;
+                    activity.exit = Some(i32::from_be_bytes(raw.to_be_bytes()))
+                }
+                _ => {}
+            }
+        }
+        Ok(activity)
+    }
+}
+
+/// The most records a reader takes in one [`Activity`].
+const MAX_ACTIVITY_COUNT: usize = 256;
 
 /// What a server can do beyond terminal sessions: the answer to `features`.
 /// A key that is absent reads as its zero, so a server that knows nothing of
@@ -1668,6 +2063,15 @@ pub enum Message {
     /// Hearing of the end this way is not the end having been told to the
     /// session's clients: the session is kept for them as it always was.
     Wait,
+    /// Client to server: ask to be told whenever what the terminal is doing changes
+    /// (a [`TerminalState`], on the connection and the session it names), and when the
+    /// program ends (an `Ended`, as for `Wait`), from a connection that has not attached.
+    /// The first is sent at once, so that what the later ones change is known; no more
+    /// is sent for what the terminal's output alone does (a program that writes text and
+    /// reports nothing changes none of it). A server from before this skips the message,
+    /// and says nothing: a client that has had no `TerminalState` soon after it cannot
+    /// count on one.
+    Watch,
     /// Client to server: the label of the session, replaced by this text, or
     /// cleared when it is empty (at most [`MAX_LABEL`] bytes). The bridge answers
     /// it, as it does `New`; nothing is said when it was done.
@@ -1828,6 +2232,7 @@ impl Message {
             Message::Write(_) => kind::WRITE,
             Message::Read(_) => kind::READ,
             Message::Wait => kind::WAIT,
+            Message::Watch => kind::WATCH,
             Message::Label(_) => kind::LABEL,
             Message::Forget => kind::FORGET,
             Message::DropInput => kind::DROP_INPUT,
@@ -1855,6 +2260,7 @@ impl Message {
             | Message::List
             | Message::Features
             | Message::Wait
+            | Message::Watch
             | Message::Forget
             | Message::DropInput
             | Message::Ask => Vec::new(),
@@ -2013,6 +2419,7 @@ impl Message {
             kind::WRITE => Message::Write(strokes_from_block(payload)?),
             kind::READ => Message::Read(Capture::from_block(payload)?),
             kind::WAIT => Message::Wait,
+            kind::WATCH => Message::Watch,
             kind::FORGET => Message::Forget,
             kind::DROP_INPUT => Message::DropInput,
             kind::LABEL => {

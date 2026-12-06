@@ -31,6 +31,12 @@ section is not released.
 - **`kablo_proto::program_status`** holds the rules for the records a program keeps in its terminal with `OSC 7501`
   (what a report may say, how it is read, how long a record lives), so the relay and the terminal application read the
   same bytes the same way.
+- **A session keeps what its program says of itself, and says it without anyone attached.** The status records a program
+  keeps with `OSC 7501`, the terminal's title, the bell, notifications and whether a command runs are read by the session
+  itself, and `status` answers them (`kablo list --json` has `title` and `status` for each session: a list of records, `[]`
+  when the program reported none, `null` when the session cannot tell). A client that sends the new `watch` message is
+  told when they change, and when the program ends, like one that is attached, though it attaches to nothing; a program
+  that only writes text changes none of it. The messages are described in `docs/PROTOCOL.md` (`watch`, `activity`).
 
 ### Changed
 

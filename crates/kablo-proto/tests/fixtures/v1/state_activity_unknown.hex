@@ -1,0 +1,12 @@
+# state of "work" from a relay that took the place of another and does not know what the program
+# reported: an activity that says a title and no records (records known and none is an empty key 1)
+8b                                  # kind 0x8b: state
+00                                  # channel 0: terminal session
+04                                  # session id length 4
+00 00 00 0f                         # payload length 15
+77 6f 72 6b                         # session id "work"
+00 06                               # tlv key 6: activity: no records key, so the records are not known
+00 00 00 09                         #   length 9
+00 02                               #   tlv key 2
+00 00 00 03                         #     length 3
+7a 73 68                            #     title "zsh"

@@ -388,7 +388,13 @@ them. It is spoken over its standard input and output ([docs/PROTOCOL.md](docs/P
   `status` before it relies on them. `status` and `new` carry the label, and
   `list --json` has the key `label`; `status` and `list --json` also carry when
   the session started, when the program in front did, whether that program is
-  the session's own and when the program last wrote. `kablo wait`
+  the session's own and when the program last wrote. A session also keeps what
+  its program says of itself (the status records of `OSC 7501`, the title, the
+  bell, notifications, whether a command runs), and `status` and `list --json`
+  (`title`, and `status`: a list of records, `[]` when the program reported none,
+  `null` when the session cannot tell) answer it; a client that sends `watch` is
+  told when it changes without attaching, as it is told when the program ends
+  (`activity` and `watch` in the protocol). `kablo wait`
   ends with the program's status, 124 when `--for` ran out and 255
   for kablo's own trouble; the other commands end with `0`, `1` for kablo's own
   trouble and `64` for a command line that does not parse.

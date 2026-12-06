@@ -25,9 +25,9 @@ use kablo_proto::v1::stream::{
     self, Command, FailCode, Incoming, IncomingDecoder, Side, read_incoming,
 };
 use kablo_proto::v1::{
-    self, Capture, ClientName, Exit, Features, Message, NewSession, Offers, Packet, PacketDecoder,
-    Size, Standing, State, Status, Stroke, TerminalState, View, key, kind, read_packet,
-    write_packet,
+    self, Activity, Capture, ClientName, Exit, Features, Message, NewSession, Notice, Offers,
+    Packet, PacketDecoder, Size, Standing, State, Status, StatusRecord, Stroke, TerminalState,
+    View, key, kind, read_packet, write_packet,
 };
 use kablo_proto::{CHANNEL_SESSION, CHANNEL_STREAM, Error, SessionId, WIRE, tlv};
 
@@ -102,6 +102,49 @@ fn asking_for_a_password() -> TerminalState {
         state.secret = true;
         state.remote = Some(b"user@host".to_vec());
         state.remote_port = Some(2222);
+    })
+}
+
+/// Claude in the foreground with two records, the title, the counters and the times: the state
+/// the `state_activity` fixture holds.
+fn claude_at_work() -> TerminalState {
+    terminal(|state| {
+        state.program = Some(b"claude".to_vec());
+        state.activity = Some(with(Activity::default(), |a| {
+            a.records = Some(vec![
+                with(StatusRecord::new("", "working"), |r| {
+                    r.progress = Some(40);
+                    r.app = Some("claude".into());
+                    r.effective_app = Some("claude".into());
+                    r.updated_at = Some(1_760_010_000);
+                    r.since = Some(1_760_009_990);
+                    r.owner = Some(b"claude".to_vec());
+                }),
+                with(StatusRecord::new("build", "blocked"), |r| {
+                    r.kind = Some("approval".into());
+                    r.effective_app = Some("claude".into());
+                    r.title = Some("Run the tests?".into());
+                    r.msg = Some("npm test".into());
+                }),
+            ]);
+            a.title = Some("claude".into());
+            a.command_running = true;
+            a.bells = 2;
+            a.notices = 1;
+            a.notice = Some(Notice::new(Some("Build"), "done"));
+            a.ended = 3;
+            a.exit = Some(1);
+        }));
+        state.size = Some(Size {
+            cols: 120,
+            rows: 40,
+            xpixel: 0,
+            ypixel: 0,
+        });
+        state.label = Some("deploy".into());
+        state.started = Some(1_760_000_000);
+        state.front_started = Some(1_760_007_260);
+        state.front_is_own = Some(false);
     })
 }
 
@@ -500,6 +543,7 @@ fn messages() -> Vec<(&'static str, Packet)> {
             }))),
         ),
         ("wait", work(Message::Wait)),
+        ("watch", work(Message::Watch)),
         ("label", work(Message::Label("deploy".into()))),
         ("label_clear", work(Message::Label(String::new()))),
         ("forget", work(Message::Forget)),
@@ -619,6 +663,25 @@ fn messages() -> Vec<(&'static str, Packet)> {
             }))),
         ),
         (
+            "status_reply_activity",
+            work(Message::StatusReply(with(Status::new(id("work")), |s| {
+                s.pid = 4242;
+                s.size = Size {
+                    cols: 80,
+                    rows: 24,
+                    xpixel: 0,
+                    ypixel: 0,
+                };
+                s.offset = 5000;
+                s.activity = Some(with(Activity::default(), |a| {
+                    a.records = Some(Vec::new());
+                    a.command_running = true;
+                    a.ended = 2;
+                    a.exit = Some(-1);
+                }));
+            }))),
+        ),
+        (
             "status_reply_times",
             work(Message::StatusReply(with(Status::new(id("work")), |s| {
                 s.pid = 4242;
@@ -657,6 +720,16 @@ fn messages() -> Vec<(&'static str, Packet)> {
         (
             "state_empty",
             work(Message::TerminalState(TerminalState::default())),
+        ),
+        (
+            "state_activity",
+            work(Message::TerminalState(claude_at_work())),
+        ),
+        (
+            "state_activity_unknown",
+            work(Message::TerminalState(terminal(|state| {
+                state.activity = Some(with(Activity::default(), |a| a.title = Some("zsh".into())));
+            }))),
         ),
         (
             "list_reply_empty",
@@ -930,6 +1003,7 @@ fn every_message_kind_has_a_fixture() {
         WRITE,
         READ,
         WAIT,
+        WATCH,
         LABEL,
         FORGET,
         DROP_INPUT,
@@ -1551,9 +1625,9 @@ fn a_status_from_before_the_times_reads_them_as_unknown() {
     let own = with(old.clone(), |s| s.front_is_own = Some(true));
     assert_eq!(Status::from_block(&own.to_block()).unwrap(), own);
     // A reader that knows none of the keys skips them (this one does not know
-    // key 22 either) and reads what it does know.
+    // key 23 either) and reads what it does know.
     let mut future = newer.to_block();
-    future.extend_from_slice(&[0, 22, 0, 0, 0, 2, 1, 2]);
+    future.extend_from_slice(&[0, 23, 0, 0, 0, 2, 1, 2]);
     assert_eq!(Status::from_block(&future).unwrap(), newer);
     // A value of the wrong length is not read as another.
     for entry in [
@@ -2469,10 +2543,11 @@ fn the_new_kinds_have_names_and_the_kinds_after_them_do_not() {
     assert_eq!(v1::kind_name(kind::WRITE), "write");
     assert_eq!(v1::kind_name(kind::READ), "read");
     assert_eq!(v1::kind_name(kind::WAIT), "wait");
+    assert_eq!(v1::kind_name(kind::WATCH), "watch");
     assert_eq!(v1::kind_name(kind::LABEL), "label");
     assert_eq!(v1::kind_name(kind::FORGET), "forget");
     assert_eq!(v1::kind_name(kind::DROP_INPUT), "drop_input");
-    assert_eq!(v1::kind_name(0x14), "unknown");
+    assert_eq!(v1::kind_name(0x15), "unknown");
     assert_eq!(v1::kind_name(kind::STATE), "state");
     assert_eq!(v1::kind_name(kind::ASK_REPLY), "ask_reply");
     assert_eq!(v1::kind_name(kind::TICKET), "ticket");
@@ -3011,6 +3086,7 @@ fn the_kinds_of_driving_go_the_way_their_halves_say() {
         (kind::WRITE, false),
         (kind::READ, false),
         (kind::WAIT, false),
+        (kind::WATCH, false),
         (kind::LABEL, false),
         (kind::FORGET, false),
         (kind::DROP_INPUT, false),
@@ -3215,9 +3291,9 @@ fn a_forget_says_nothing_and_a_reader_that_does_not_know_it_reads_on() {
     );
 
     // `read_packet` passes over a frame of a kind it has no name for and gives the next.
-    let mut stream = raw(0x14, 0, "work", &[1, 2, 3]);
+    let mut stream = raw(0x15, 0, "work", &[1, 2, 3]);
     stream.extend(fixture("forget"));
-    stream.extend(raw(0x14, 0, "work", &[]));
+    stream.extend(raw(0x15, 0, "work", &[]));
     stream.extend(fixture("wait"));
     let mut reader = stream.as_slice();
     assert_eq!(
@@ -3248,9 +3324,9 @@ fn a_drop_input_says_nothing_and_a_reader_that_does_not_know_it_reads_on() {
     assert_eq!(Message::DropInput.kind(), kind::DROP_INPUT);
     assert_ne!(kind::DROP_INPUT, kind::FORGET);
 
-    let mut stream = raw(0x14, 0, "work", &[1, 2, 3]);
+    let mut stream = raw(0x15, 0, "work", &[1, 2, 3]);
     stream.extend(fixture("drop_input"));
-    stream.extend(raw(0x14, 0, "work", &[]));
+    stream.extend(raw(0x15, 0, "work", &[]));
     stream.extend(fixture("forget"));
     let mut reader = stream.as_slice();
     assert_eq!(
@@ -3467,4 +3543,161 @@ fn a_screen_text_piece_cannot_outgrow_a_frame_and_may_end_anywhere() {
             .unwrap_err()
             .is_recoverable()
     );
+}
+
+#[test]
+fn an_activity_says_whether_the_records_are_known_and_a_field_with_nothing_to_say_is_not_written() {
+    // Nothing to say, and the records not known: no bytes. Known and none: the one key.
+    assert_eq!(Activity::default().to_block(), Vec::<u8>::new());
+    assert_eq!(Activity::from_block(&[]).unwrap(), Activity::default());
+    let none = with(Activity::default(), |a| a.records = Some(Vec::new()));
+    assert_eq!(none.to_block(), [0, 1, 0, 0, 0, 0]);
+    assert_eq!(Activity::from_block(&none.to_block()).unwrap(), none);
+    assert_ne!(none, Activity::default());
+
+    // A counter at nothing is not written; a command that is not running is not either.
+    let quiet = with(Activity::default(), |a| a.title = Some("zsh".into()));
+    assert_eq!(quiet.to_block(), [0, 2, 0, 0, 0, 3, b'z', b's', b'h']);
+    let state = claude_at_work();
+    let activity = state.activity.clone().unwrap();
+    assert_eq!(
+        Activity::from_block(&activity.to_block()).unwrap(),
+        activity
+    );
+    let keys: Vec<u16> = tlv::entries(&activity.to_block())
+        .map(|e| e.unwrap().0)
+        .collect();
+    assert_eq!(keys, [1, 2, 3, 4, 5, 6, 7, 8]);
+    // A notice without a title, and a code that says nothing of the command.
+    let plain = with(Activity::default(), |a| {
+        a.notices = 1;
+        a.notice = Some(Notice::new(None, "ready"));
+    });
+    assert_eq!(Activity::from_block(&plain.to_block()).unwrap(), plain);
+    assert!(
+        !tlv::entries(&plain.to_block()).any(|e| e.unwrap().0 == 8),
+        "no exit code was said"
+    );
+}
+
+#[test]
+fn a_reader_of_an_activity_skips_what_it_does_not_know_and_refuses_what_is_cut_or_too_many() {
+    // A key from a later version in the activity, in a record and in the notice.
+    let mut record = StatusRecord::new("a", "done").to_block();
+    record.extend_from_slice(&[0x0f, 0xff, 0, 0, 0, 1, 7]);
+    let mut records = Vec::new();
+    records.extend_from_slice(&[0, 1, 0, 0, 0, record.len() as u8]);
+    records.extend_from_slice(&record);
+    // An entry of the records that is not a record is no record.
+    records.extend_from_slice(&[0, 9, 0, 0, 0, 1, 7]);
+    let mut block = vec![0, 1, 0, 0, 0, records.len() as u8];
+    block.extend_from_slice(&records);
+    block.extend_from_slice(&[0x0f, 0xff, 0, 0, 0, 0]);
+    block.extend_from_slice(&[0, 6, 0, 0, 0, 7, 0x0f, 0xff, 0, 0, 0, 1, 7]);
+    let activity = Activity::from_block(&block).unwrap();
+    assert_eq!(activity.records, Some(vec![StatusRecord::new("a", "done")]));
+    assert_eq!(activity.notice, Some(Notice::new(None, "")));
+
+    for bad in [
+        // a counter of the wrong size, a code of the wrong size, text that is not text
+        [0, 4, 0, 0, 0, 4, 0, 0, 0, 1].as_slice(),
+        [0, 8, 0, 0, 0, 1, 1].as_slice(),
+        [0, 2, 0, 0, 0, 1, 0xff].as_slice(),
+        // a record cut short, a record whose state is not text, an entry cut short
+        [0, 1, 0, 0, 0, 8, 0, 1, 0, 0, 0, 9, 0, 0].as_slice(),
+        [0, 1, 0, 0, 0, 9, 0, 1, 0, 0, 0, 3, 0, 2, 0, 0, 0, 1, 0xff].as_slice(),
+        [0, 3, 0, 0, 0, 9].as_slice(),
+    ] {
+        assert!(Activity::from_block(bad).is_err(), "{bad:?}");
+    }
+    // More records than a relay keeps is not what a relay says.
+    let empty_record = [0u8, 1, 0, 0, 0, 0];
+    let many: Vec<u8> = empty_record.iter().copied().cycle().take(6 * 257).collect();
+    let mut block = vec![0, 1];
+    block.extend_from_slice(&(many.len() as u32).to_be_bytes());
+    block.extend_from_slice(&many);
+    assert!(Activity::from_block(&block).is_err());
+    let fits: Vec<u8> = empty_record.iter().copied().cycle().take(6 * 256).collect();
+    let mut block = vec![0, 1];
+    block.extend_from_slice(&(fits.len() as u32).to_be_bytes());
+    block.extend_from_slice(&fits);
+    assert_eq!(
+        Activity::from_block(&block).unwrap().records.unwrap().len(),
+        256
+    );
+}
+
+#[test]
+fn what_a_state_and_a_status_add_is_new_keys_so_a_reader_from_before_reads_what_it_knew() {
+    let full = claude_at_work();
+    let before = terminal(|state| state.program = full.program.clone());
+    let block = full.to_block();
+    // The keys a reader from before knows come first, byte for byte; everything else is a key
+    // it skips.
+    assert!(block.starts_with(&before.to_block()));
+    let keys: Vec<u16> = tlv::entries(&block).map(|e| e.unwrap().0).collect();
+    assert_eq!(keys, [1, 6, 7, 8, 9, 10, 11]);
+    // The bytes of a state with nothing new are the bytes they always were.
+    assert_eq!(asking_for_a_password().to_block(), fixture("state")[11..]);
+    let status = with(Status::new(id("work")), |s| {
+        s.activity = Some(Activity::default());
+    });
+    let keys: Vec<u16> = tlv::entries(&status.to_block())
+        .map(|e| e.unwrap().0)
+        .collect();
+    assert_eq!(keys.last(), Some(&22));
+    assert_eq!(Status::from_block(&status.to_block()).unwrap(), status);
+    assert_eq!(
+        Status::from_block(&Status::new(id("work")).to_block())
+            .unwrap()
+            .activity,
+        None
+    );
+}
+
+#[test]
+fn an_activity_at_its_limits_is_a_message_that_fits_and_records_that_do_not_are_cut_whole() {
+    let big = |n: usize| {
+        with(StatusRecord::new(&"i".repeat(n), "working"), |r| {
+            r.title = Some("t".repeat(192));
+            r.msg = Some("m".repeat(2048));
+            r.app = Some("a".repeat(32));
+            r.updated_at = Some(1);
+            r.since = Some(1);
+            r.owner = Some(vec![b'o'; 64]);
+        })
+    };
+    let records: Vec<StatusRecord> = (0..256)
+        .map(|n| {
+            let mut r = big(100);
+            r.id = format!("{n:0>100}");
+            r
+        })
+        .collect();
+    let activity = with(Activity::default(), |a| {
+        a.records = Some(records.clone());
+        a.title = Some("T".repeat(1024));
+        a.notice = Some(Notice::new(Some(&"n".repeat(256)), &"b".repeat(1024)));
+    });
+    let state = terminal(|state| state.activity = Some(activity.clone()));
+    let mut wire = Vec::new();
+    work(Message::TerminalState(state))
+        .encode(&mut wire)
+        .unwrap();
+    let mut reader = wire.as_slice();
+    let Some(Packet {
+        message: Message::TerminalState(read),
+        ..
+    }) = read_packet(&mut reader).unwrap()
+    else {
+        panic!("a state was written");
+    };
+    let said = read.activity.unwrap();
+    let said_records = said.records.unwrap();
+    // Not all of them: the ones that fit, whole and in order.
+    assert!(!said_records.is_empty() && said_records.len() < records.len());
+    assert_eq!(said_records[..], records[..said_records.len()]);
+    assert_eq!(said.title, activity.title);
+    assert_eq!(said.notice, activity.notice);
+    assert!(wire.len() < 100 * 1024, "{}", wire.len());
 }

@@ -1,0 +1,102 @@
+# state of "work": claude in the foreground, whose records are known (its own, working at 40%,
+# and a build that waits for an answer), with the terminal's title, a command running, two bells,
+# one notification, three commands ended (the last with code 1), the size, the label and the times
+8b                                  # kind 0x8b: state
+00                                  # channel 0: terminal session
+04                                  # session id length 4
+00 00 01 71                         # payload length 369
+77 6f 72 6b                         # session id "work"
+00 01                               # tlv key 1
+00 00 00 06                         #   length 6
+63 6c 61 75 64 65                   #   foreground program "claude"
+00 06                               # tlv key 6: activity
+00 00 01 22                         #   length 290
+00 01                               #   tlv key 1: the records: known, two of them
+00 00 00 ba                         #     length 186
+00 01                               #     tlv key 1: a record
+00 00 00 5a                         #       length 90
+00 01                               #       tlv key 1
+00 00 00 00                         #         length 0
+                                    #         id "" (the program's own)
+00 02                               #       tlv key 2
+00 00 00 07                         #         length 7
+77 6f 72 6b 69 6e 67                #         state "working"
+00 04                               #       tlv key 4
+00 00 00 01                         #         length 1
+28                                  #         progress 40
+00 05                               #       tlv key 5
+00 00 00 06                         #         length 6
+63 6c 61 75 64 65                   #         app "claude"
+00 06                               #       tlv key 6
+00 00 00 06                         #         length 6
+63 6c 61 75 64 65                   #         effective app "claude"
+00 09                               #       tlv key 9
+00 00 00 08                         #         length 8
+00 00 00 00 68 e7 9f 10             #         updated at 1760010000
+00 0a                               #       tlv key 10
+00 00 00 08                         #         length 8
+00 00 00 00 68 e7 9f 06             #         since 1760009990
+00 0b                               #       tlv key 11
+00 00 00 06                         #         length 6
+63 6c 61 75 64 65                   #         owner "claude"
+00 01                               #     tlv key 1: a record
+00 00 00 54                         #       length 84
+00 01                               #       tlv key 1
+00 00 00 05                         #         length 5
+62 75 69 6c 64                      #         id "build"
+00 02                               #       tlv key 2
+00 00 00 07                         #         length 7
+62 6c 6f 63 6b 65 64                #         state "blocked"
+00 03                               #       tlv key 3
+00 00 00 08                         #         length 8
+61 70 70 72 6f 76 61 6c             #         kind "approval"
+00 06                               #       tlv key 6
+00 00 00 06                         #         length 6
+63 6c 61 75 64 65                   #         effective app "claude" (its parent's)
+00 07                               #       tlv key 7
+00 00 00 0e                         #         length 14
+52 75 6e 20 74 68 65 20 74 65 73 74 73 3f#         title "Run the tests?"
+00 08                               #       tlv key 8
+00 00 00 08                         #         length 8
+6e 70 6d 20 74 65 73 74             #         msg "npm test"
+00 02                               #   tlv key 2
+00 00 00 06                         #     length 6
+63 6c 61 75 64 65                   #     title "claude"
+00 03                               #   tlv key 3
+00 00 00 01                         #     length 1
+01                                  #     command running
+00 04                               #   tlv key 4
+00 00 00 08                         #     length 8
+00 00 00 00 00 00 00 02             #     bells 2
+00 05                               #   tlv key 5
+00 00 00 08                         #     length 8
+00 00 00 00 00 00 00 01             #     notices 1
+00 06                               #   tlv key 6: the last notice
+00 00 00 15                         #     length 21
+00 01                               #     tlv key 1
+00 00 00 05                         #       length 5
+42 75 69 6c 64                      #       title "Build"
+00 02                               #     tlv key 2
+00 00 00 04                         #       length 4
+64 6f 6e 65                         #       body "done"
+00 07                               #   tlv key 7
+00 00 00 08                         #     length 8
+00 00 00 00 00 00 00 03             #     ended 3
+00 08                               #   tlv key 8
+00 00 00 04                         #     length 4
+00 00 00 01                         #     exit 1
+00 07                               # tlv key 7
+00 00 00 08                         #   length 8
+00 78 00 28 00 00 00 00             #   size (120, 40, 0, 0)
+00 08                               # tlv key 8
+00 00 00 06                         #   length 6
+64 65 70 6c 6f 79                   #   label "deploy"
+00 09                               # tlv key 9
+00 00 00 08                         #   length 8
+00 00 00 00 68 e7 78 00             #   started 1760000000
+00 0a                               # tlv key 10
+00 00 00 08                         #   length 8
+00 00 00 00 68 e7 94 5c             #   front started 1760007260
+00 0b                               # tlv key 11
+00 00 00 01                         #   length 1
+00                                  #   front is own: no

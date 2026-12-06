@@ -741,6 +741,7 @@ fn is_request(message: &Message) -> bool {
             | Message::Write(_)
             | Message::Read(_)
             | Message::Wait
+            | Message::Watch
             | Message::Forget
             | Message::DropInput
     )

@@ -103,14 +103,13 @@ use kablo_proto::v1::{
     TerminalState, View,
 };
 use kablo_proto::{SessionId, WIRE};
-use kablo_screen::Screen;
 
+use crate::activity::Stamps;
 use crate::handshake::{Opening, Served};
 use crate::inner::{self, ADOPT_DESCRIPTORS, Decoder, INNER, ToRelay, ToWarden};
 use crate::journal::Journal;
 use crate::mirror::{
-    Core, Feed, Piece, REPLAY_LIMIT, SCREEN_CHUNK, SCREEN_RESTARTS, ScreenState, Worker,
-    replay_start, replayed_mark,
+    self, Core, Feed, Piece, SCREEN_CHUNK, SCREEN_RESTARTS, ScreenState, Worker, replayed_mark,
 };
 use crate::procinfo;
 use crate::pty;
@@ -169,6 +168,12 @@ impl Settle {
         self.due = Some(now + STATE_SETTLE);
     }
 
+    /// Look again in `delay`, or sooner if a look is due before.
+    fn arm_in(&mut self, now: Instant, delay: Duration) {
+        let due = now + delay;
+        self.due = Some(self.due.map_or(due, |earlier| earlier.min(due)));
+    }
+
     fn cancel(&mut self) {
         self.due = None;
     }
@@ -187,6 +192,10 @@ impl Settle {
         false
     }
 }
+
+/// How long a look is made again for a screen that has not caught up with the reads
+/// ([`Relay::look_again_if_the_screen_is_behind`]).
+const BEHIND_LOOKS: Duration = Duration::from_secs(10);
 
 /// The least time between two looks at the terminal that output brings. Output keeps the
 /// look prompt for the first of it after quiet (a program that starts and prints at once is
@@ -383,6 +392,10 @@ struct Client {
     /// Telling it is not delivery: the session is kept for the clients that
     /// were attached to it ([`Relay::drive`]).
     waiting: bool,
+    /// It asked to be told whenever what the terminal is doing changes (`watch`), and has
+    /// not been told the program ended: what is told to the clients that are attached is
+    /// told to it ([`Relay::tell_the_others`]). It is `waiting` too, for the end.
+    watching: bool,
     /// The `ping`s it sent that name the session and are not answered yet: each
     /// waits for the program's terminal to take the input that was queued before
     /// it. `(owed, session, bytes)`: answered once [`Relay::input_taken`] has
@@ -411,6 +424,7 @@ impl Client {
         self.sent = 0;
         self.asked = None;
         self.waiting = false;
+        self.watching = false;
         self.pings.clear();
         self.dropped_behind_at = Some(now);
     }
@@ -551,6 +565,18 @@ struct Relay {
     /// were attached then (`None` before the first look). A client that
     /// attaches later is told on its own, whatever this says.
     told: Option<TerminalState>,
+    /// When and by whom the records of the program's status were reported.
+    stamps: Stamps,
+    /// The screen's version ([`Core::version`]) the stamps are up to date with.
+    stamped: u64,
+    /// Since when the looks have found the screen behind the reads, while they have.
+    behind_since: Option<Instant>,
+    /// What [`Relay::activity_now`] said last, and the version of the screen it was said for:
+    /// a look that finds the version where it was does not take the screen's lock.
+    activity_said: Option<(u64, kablo_proto::v1::Activity)>,
+    /// When the foreground program that is not the session's own started, for the one last
+    /// looked at (`(pid, started)`).
+    front_started: Option<(u32, Option<u64>)>,
     /// Looks at the terminal, and remembers the command line it read.
     watch: procinfo::Watch,
     /// The look that follows output or input by a moment.
@@ -635,8 +661,12 @@ impl Relay {
             .unwrap_or(pty::DEFAULT_SIZE);
         // A terminal bigger than a screen may be (one a session was given
         // before the limit) is shown at the most.
-        let screen = Screen::new(size.cols.min(MAX_COLS), size.rows.min(MAX_ROWS), history);
-        let screen_at = replay_start(&journal, REPLAY_LIMIT);
+        let (screen, screen_at) = mirror::begin(
+            size.cols.min(MAX_COLS),
+            size.rows.min(MAX_ROWS),
+            history,
+            &journal,
+        );
         let last_reply = replayed_mark(&journal, screen_at);
         let journal = Arc::new(journal);
         let core = Core::new(
@@ -695,6 +725,11 @@ impl Relay {
             quit: false,
             accept_paused: false,
             told: None,
+            stamps: Stamps::default(),
+            stamped: 0,
+            behind_since: None,
+            activity_said: None,
+            front_started: None,
             watch: procinfo::Watch::default(),
             settle: Settle::default(),
             looks: Looks::default(),
@@ -758,8 +793,8 @@ impl Relay {
                 }
             }
             // The look after output or input waits on the clock, and only while
-            // there is someone to tell.
-            if self.exit.is_some() || self.attached() == 0 {
+            // there is someone to tell (attached, or watching).
+            if self.exit.is_some() || self.listening() == 0 {
                 self.settle.cancel();
             }
             // The pause that left the terminal out of the set, and not a second look at it:
@@ -877,6 +912,7 @@ impl Relay {
             ToRelay::Go => {
                 self.feed_screen(Feed::Held);
                 self.take_marks();
+                self.baseline_stamps();
                 self.live = true;
                 self.reading = true;
                 if self.exit.is_some() {
@@ -1169,7 +1205,97 @@ impl Relay {
             return TerminalState::default();
         }
         self.looks.made(Instant::now());
-        self.watch.look(self.master.as_fd(), self.child_pid)
+        let (mut state, front) = self
+            .watch
+            .look_with_pid(self.master.as_fd(), self.child_pid);
+        // Read late if it could not be read at the start: it is lost once the program has
+        // ended.
+        if self.started.is_none() {
+            self.started = sys::started_at(self.child_pid);
+        }
+        // The columns and rows: the pixels are the client's own and say nothing of the terminal.
+        state.size = sys::window_size(self.master.as_fd()).ok().map(|size| Size {
+            cols: size.cols,
+            rows: size.rows,
+            xpixel: 0,
+            ypixel: 0,
+        });
+        state.label = self.label();
+        state.started = self.started;
+        let own = front == self.child_pid;
+        state.front_is_own = Some(own);
+        state.front_started = if own {
+            self.started
+        } else {
+            self.started_of(front)
+        };
+        state.activity = Some(self.activity_now());
+        state
+    }
+
+    /// When process `pid` started: read once for the one that is in front for as long as it
+    /// is, not at every look.
+    fn started_of(&mut self, pid: u32) -> Option<u64> {
+        if let Some((cached, started)) = self.front_started
+            && cached == pid
+            && started.is_some()
+        {
+            return started;
+        }
+        let started = sys::started_at(pid);
+        self.front_started = Some((pid, started));
+        started
+    }
+
+    /// What the stream says of the program that runs: the records with their times, the
+    /// title and the counters, as the screen has them now.
+    fn activity_now(&mut self) -> kablo_proto::v1::Activity {
+        // The screen's thread holds its lock while it parses, and a look is not to wait for
+        // it: what the screen says of the program only changes when its version does.
+        if let Some((version, said)) = &self.activity_said
+            && *version == self.core.version()
+        {
+            return said.clone();
+        }
+        let core = Arc::clone(&self.core);
+        let state = core.lock();
+        self.stamp(&state);
+        let said = self.stamps.activity(&state.screen);
+        self.activity_said = Some((core.version(), said.clone()));
+        said
+    }
+
+    /// Stamps the records the screen has taken in since the stamps were last brought up to
+    /// date: at `now`, and by the program in the foreground now (the one that reported them,
+    /// unless it has already gone). Called with the screen's lock, at the moment the screen
+    /// is fed when nobody is attached and at each look otherwise, so the time is that of the
+    /// report and not of whoever asks.
+    fn stamp(&mut self, state: &ScreenState) {
+        let version = self.core.version();
+        if version == self.stamped {
+            return;
+        }
+        self.stamped = version;
+        let now = sys::unix_now();
+        let (master, child, ended) = (self.master.as_fd(), self.child_pid, self.exit.is_some());
+        let watch = &mut self.watch;
+        let mut owner = || {
+            if ended {
+                None
+            } else {
+                watch.look(master, child).program
+            }
+        };
+        self.stamps.stamp(state.screen.status(), now, &mut owner);
+    }
+
+    /// The records the screen has when the relay begins are of a time it does not know.
+    fn baseline_stamps(&mut self) {
+        let core = Arc::clone(&self.core);
+        let state = core.lock();
+        self.stamps.baseline(state.screen.status());
+        self.stamped = self.core.version();
+        self.activity_said = None;
     }
 
     /// At the end of a turn in which output was read, or when the look after
@@ -1186,12 +1312,31 @@ impl Relay {
     fn look_at_the_terminal_at(&mut self, now: Instant) {
         let output = std::mem::take(&mut self.output_read) && self.looks.output_due(now);
         let due = self.settle.fire(now);
-        if !(output || due) || self.exit.is_some() || self.attached() == 0 {
+        if !(output || due) || self.exit.is_some() || self.listening() == 0 {
             return;
         }
         let state = self.terminal_now();
         self.looks.made(now);
         self.tell_the_others(&state, usize::MAX);
+        self.look_again_if_the_screen_is_behind(now);
+    }
+
+    /// The screen's thread is woken for a backlog and not for every read (a report of a few
+    /// bytes waits for whoever looks at the screen next), so what it has not read yet is not
+    /// in the state just told, and with no more output there would be no later look. The
+    /// thread is woken and the look made again in a moment, for as long as it takes it to
+    /// catch up (and no longer than [`BEHIND_LOOKS`]: a screen that does not move is not
+    /// waited for for ever).
+    fn look_again_if_the_screen_is_behind(&mut self, now: Instant) {
+        if self.attached() == 0 || self.journal.total() <= self.core.parsed() {
+            self.behind_since = None;
+            return;
+        }
+        let since = *self.behind_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < BEHIND_LOOKS {
+            self.core.wake_worker();
+            self.settle.arm_in(now, LOOK_INTERVAL);
+        }
     }
 
     /// Tells every attached client but `except` that the terminal is `now`,
@@ -1203,7 +1348,7 @@ impl Relay {
         }
         self.told = Some(now.clone());
         for i in 0..self.clients.len() {
-            if i != except && self.is_attached(i) {
+            if i != except && self.is_listening(i) {
                 let session = Some(self.id.clone());
                 self.queue(i, session, Message::TerminalState(now.clone()));
             }
@@ -1246,12 +1391,14 @@ impl Relay {
                     core.parsed_to(state.at);
                 }
                 Piece::Lapped => {
-                    state.at = journal.total();
+                    state.skip_to(journal.total());
                     core.parsed_to(state.at);
                     break;
                 }
             }
         }
+        // The time of a report is when this thread read it, when it is the one that did.
+        self.stamp(&state);
     }
 
     /// Whether the terminal's questions are being kept for the session's first client.
@@ -1266,8 +1413,19 @@ impl Relay {
             self.wait_for_client = None;
             if self.live {
                 self.catch_up();
+                // What the screen took in is looked for, though nothing more is read.
+                self.settle.arm(now);
             }
         }
+    }
+
+    /// How many clients are told what the terminal does: those that are attached and those
+    /// that watch.
+    fn listening(&self) -> usize {
+        self.clients
+            .iter()
+            .filter(|client| !client.dead && (client.attach.is_some() || client.watching))
+            .count()
     }
 
     /// How many clients are attached.
@@ -1290,6 +1448,9 @@ impl Relay {
         if state.screen.size() != (size.cols, size.rows) {
             state.screen.resize(size.cols, size.rows);
         }
+        drop(state);
+        // The terminal's size is part of what it says of itself.
+        self.settle.arm(Instant::now());
     }
 
     /// A picture of the screen as it is at the end of the journal.
@@ -1454,6 +1615,7 @@ impl Relay {
             upgrading: false,
             asked: None,
             waiting: false,
+            watching: false,
             pings: VecDeque::new(),
             typed_to: 0,
             dropped_behind_at: None,
@@ -1657,6 +1819,17 @@ impl Relay {
                     client.waiting = true;
                 }
             }
+            // Told how the terminal is now, and then of each change; the end of the program
+            // as to one that waits. Nothing attaches.
+            Message::Watch => {
+                if let Some(client) = self.clients.get_mut(i) {
+                    client.waiting = true;
+                    client.watching = true;
+                }
+                let now = self.terminal_now();
+                self.tell_the_others(&now, i);
+                self.queue(i, Some(self.id.clone()), Message::TerminalState(now));
+            }
             Message::Forget => self.forget(i),
             Message::DropInput => self.drop_input(i),
             Message::Label(_) => self.error(
@@ -1696,6 +1869,13 @@ impl Relay {
         self.clients
             .get(i)
             .is_some_and(|client| client.attach.is_some())
+    }
+
+    /// Whether client `i` is told what the terminal does: attached, or watching.
+    fn is_listening(&self, i: usize) -> bool {
+        self.clients
+            .get(i)
+            .is_some_and(|client| client.attach.is_some() || client.watching)
     }
 
     fn was_dropped_behind(&self, i: usize) -> bool {
@@ -1953,8 +2133,8 @@ impl Relay {
             return self.error(i, ErrorCode::INPUT_FULL, "the program is not taking input");
         }
         // What is typed may start a program that says nothing; there is a look
-        // to be made only for somebody who is shown the result.
-        if self.attached() > 0 {
+        // to be made only for somebody who is told the result.
+        if self.listening() > 0 {
             self.settle.arm(Instant::now());
         }
     }
@@ -2179,6 +2359,7 @@ impl Relay {
         let got = journal.copy_out(from, &mut since).unwrap_or(0);
         since.truncate(got);
         state.screen.take_marks(&left, &since);
+        state.observe();
     }
 
     fn status(&mut self) -> Status {
@@ -2226,6 +2407,8 @@ impl Relay {
         status.offset = self.journal.total();
         status.retained_from = self.journal.retained_from();
         status.exit = self.exit;
+        // What the program said is the screen's, and a program that has ended said it.
+        status.activity = Some(self.activity_now());
         status.version = crate::release();
         status.warden_version.clone_from(&self.warden_version);
         status.label = self.label();
@@ -2267,6 +2450,7 @@ impl Relay {
                         return;
                     }
                     client.waiting = false;
+                    client.watching = false;
                     continue;
                 }
                 break;
@@ -2332,6 +2516,7 @@ impl Relay {
                 }
                 client.ended_queued = true;
                 client.waiting = false;
+                client.watching = false;
             } else if let (true, Some(exit), true) = (ended_ready, self.exit, client.waiting) {
                 // It asked to be told after it was (or without being attached,
                 // and then attached): told again, and the end it was told as
@@ -2342,6 +2527,7 @@ impl Relay {
                     return;
                 }
                 client.waiting = false;
+                client.watching = false;
             } else {
                 break;
             }
@@ -2476,6 +2662,8 @@ impl Relay {
 mod tests {
     use super::*;
     use crate::journal::MIN_CAPACITY;
+    use crate::mirror::{REPLAY_LIMIT, replay_start};
+    use kablo_screen::Screen;
 
     /// What the program would find waiting to be read after the relay took
     /// over a session whose journal is `journal`: the answers to its questions.
@@ -2568,6 +2756,11 @@ mod tests {
             quit: false,
             accept_paused: false,
             told: None,
+            stamps: Stamps::default(),
+            stamped: 0,
+            behind_since: None,
+            activity_said: None,
+            front_started: None,
             watch: procinfo::Watch::default(),
             settle: Settle::default(),
             looks: Looks::default(),
@@ -2832,6 +3025,98 @@ mod tests {
         relay.output_read = true;
         relay.look_at_the_terminal_at(settled + LOOK_INTERVAL / 2);
         assert_eq!(relay.looks.last, Some(settled));
+    }
+
+    #[test]
+    fn a_connection_that_watches_is_looked_for_and_one_that_only_waits_is_not() {
+        let (mut relay, _slave) = relay_over(Journal::create(MIN_CAPACITY).unwrap());
+        let (mut client, _far) = client_of(false);
+        client.attach = None;
+        relay.clients.push(client);
+        let start = Instant::now();
+        // Nobody is attached and nobody watches: the look is not made, and no timer waits for it.
+        relay.output_read = true;
+        relay.settle.arm(start);
+        relay.look_at_the_terminal_at(start);
+        assert_eq!(relay.looks.last, None);
+        assert_eq!(relay.listening(), 0);
+        assert!(relay.clients[0].out.is_empty());
+
+        // The same connection, watching: the look is made and it is told.
+        relay.clients[0].watching = true;
+        assert_eq!(relay.listening(), 1);
+        assert!(relay.is_listening(0) && !relay.is_attached(0));
+        relay.output_read = true;
+        relay.settle.arm(start);
+        relay.look_at_the_terminal_at(start);
+        assert_eq!(relay.looks.last, Some(start));
+        assert!(
+            !relay.clients[0].out.is_empty(),
+            "it was told how the terminal is"
+        );
+        // A connection that is gone is nobody to tell.
+        relay.clients[0].dead = true;
+        assert_eq!(relay.listening(), 0);
+    }
+
+    #[test]
+    fn a_look_is_made_again_for_a_screen_that_has_not_caught_up_and_not_for_ever() {
+        let (mut relay, _slave) = relay_over(Journal::create(MIN_CAPACITY).unwrap());
+        let (client, _far) = client_of(false);
+        relay.clients.push(client);
+        // What was read and the screen's thread has not got to (it is woken for a backlog).
+        relay.journal.append(b"\x1b]7501;state=working\x07");
+        let start = Instant::now();
+        relay.output_read = true;
+        relay.look_at_the_terminal_at(start);
+        assert_eq!(relay.behind_since, Some(start));
+        assert_eq!(relay.settle.timeout(start), Some(LOOK_INTERVAL));
+        // The screen has caught up: the look that follows is the last.
+        relay.core.parsed_to(relay.journal.total());
+        let later = start + LOOK_INTERVAL;
+        relay.look_at_the_terminal_at(later);
+        assert_eq!(relay.behind_since, None);
+        assert_eq!(relay.settle.timeout(later), None);
+        // A screen that does not move is not waited for for ever.
+        relay.core.parsed_to(0);
+        relay.settle.arm(later);
+        relay.look_at_the_terminal_at(later + STATE_SETTLE);
+        assert!(relay.behind_since.is_some());
+        let end = later + STATE_SETTLE + BEHIND_LOOKS;
+        relay.settle.arm(end - STATE_SETTLE);
+        relay.look_at_the_terminal_at(end);
+        assert_eq!(relay.settle.timeout(end), None);
+    }
+
+    #[test]
+    fn a_look_that_finds_the_screen_where_it_was_does_not_wait_for_its_lock() {
+        let (mut relay, _slave) = relay_over(Journal::create(MIN_CAPACITY).unwrap());
+        let said = relay.activity_now();
+        assert_eq!(said.records, Some(Vec::new()));
+        // The screen's thread is in the middle of a piece: it holds the lock.
+        let core = Arc::clone(&relay.core);
+        let (held, holding) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = core.lock();
+            held.send(()).unwrap();
+            let _ = released.recv();
+        });
+        holding.recv().unwrap();
+        let at = Instant::now();
+        assert_eq!(relay.activity_now(), said);
+        assert!(
+            at.elapsed() < Duration::from_millis(500),
+            "it waited for the lock"
+        );
+        release.send(()).unwrap();
+        holder.join().unwrap();
+
+        // And a report moves it on: the next look says it.
+        relay.journal.append(b"\x1b]7501;id=a:state=working\x07");
+        relay.feed_screen(Feed::Held);
+        let after = relay.activity_now();
+        assert_eq!(after.records.as_ref().map(Vec::len), Some(1));
     }
 
     /// The program writes `bytes` to its terminal from a thread of its own: a terminal
@@ -3917,6 +4202,7 @@ mod tests {
             upgrading: false,
             asked: None,
             waiting: false,
+            watching: false,
             pings: VecDeque::new(),
             typed_to: 0,
             dropped_behind_at: None,

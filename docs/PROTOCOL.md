@@ -128,6 +128,7 @@ messages of channel 0, and the messages of channel 1 follow it.
 | 0x11 | `label` | yes | UTF-8 text of 0 to 64 bytes (empty clears) |
 | 0x12 | `forget` | yes | (empty) |
 | 0x13 | `drop_input` | yes | (empty) |
+| 0x14 | `watch` | yes | (empty) |
 | 0x81 | `attached` | yes | `offset: u64, flags: u8` (bit 0: truncated), then optionally `answered: u64` |
 | 0x82 | `output` | yes | `offset: u64`, then the bytes |
 | 0x83 | `ended` | yes | `kind: u8` (0 exit code, 1 signal), `value: i32` |
@@ -214,6 +215,7 @@ The TLV block of `status_reply` and `created`, and the value of each entry in
 | 19 | u8 | `front_is_own`: 1 when the program in the foreground is the session's own (for a session opened with a shell, the shell waiting for a command), 0 when another is; only while the session runs |
 | 20 | u64 | `output_at`: when the relay last read output from the terminal, in whole seconds on the same clock; absent until it has read some |
 | 21 | bytes | `client`: the name of one attached client, empty for one that gave none; repeated, one entry per client counted in `clients`, in the order their connections were made; at most 64 entries of at most 63 bytes of UTF-8 each |
+| 22 | block | `activity`: what the terminal's stream says of the program that runs in it (`activity`, below); absent from a relay from before it |
 
 Keys 17 to 20 are written only when known. They come from the process table
 and from the relay's own clock, never from what the program wrote, so a
@@ -254,16 +256,29 @@ Every key is optional and an absent one reads as nothing.
 | 3 | u8 | `secret`: bit 0 is set when the terminal does not show what is typed and takes it a line at a time, which is what `sudo`, `read -s` and ssh set to ask for a password (a program that wants single keys, an editor, turns the display of what is typed off but not the line mode, and is not a secret); written only when set |
 | 4 | bytes | `remote`: the target of the interactive ssh or mosh session in the foreground, as the user typed it (`user@host`, `host`, a name from ssh's configuration); an `ssh://user@host:2222` target is told as `user@host`, without its scheme and port (the port is `remote_port`); a client that shows it to a person removes control characters first |
 | 5 | u16 | `remote_port`: the port the user asked ssh for (`-p`, `-o Port=`, an `ssh://` target); absent when they asked for none, which does not say what port ssh will use, and for mosh, whose `-p` is a UDP port |
+| 6 | block | `activity`: what the terminal's stream says of the program that runs in it (`activity`, below) |
+| 7 | 8 bytes | `size`: columns, rows, then two zeros (the pixels are the client's, and say nothing of the terminal); absent when it could not be read |
+| 8 | text | `label`: the session's label, as in `status`; written only when it has one |
+| 9 | u64 | `started`: as `status` key 17 |
+| 10 | u64 | `front_started`: as `status` key 18 |
+| 11 | u8 | `front_is_own`: as `status` key 19 |
 
 A `state` is **the whole of it**: a key that is absent is nothing now, not "as
 before", so a client keeps the last one it was given and replaces it. The server
 sends one to a client right after `attached`, and then to every attached client
-whenever any of it differs from what it last sent. A change is told a moment
+whenever any of it differs from what it last sent; to a connection that sent
+`watch` (below) it sends one when the `watch` arrives, and then the same. A change is told a moment
 after it happens rather than at the instant: the server looks at the terminal
-when the program's output has arrived and shortly after the last of it, and
-shortly after a client's input (a program that starts, says nothing and keeps
-running is seen in that moment), and never on a timer while the session is idle.
-A session nobody is attached to is not looked at; `status` looks when asked.
+when the program's output has arrived and shortly after the last of it (at most
+every 50 milliseconds while output runs), and shortly after a client's input or
+a resize (a program that starts, says nothing and keeps running is seen in that
+moment), and never on a timer while the session is idle. What the program's
+output says of itself (`activity`) is in the state: a program that writes text
+and reports nothing changes none of it, so the state does not come because output
+did. A session nobody is attached to and nobody watches is not looked at;
+`status` looks when asked. The label is a file the server reads at each look, not
+something it is told of: a label that is changed while the session is idle is
+told at the next look.
 When the program ends the server sends a `state` with nothing in it (unless the
 clients were told that already) before `ended`: a password that was being asked
 for, or an ssh session, is over with it.
@@ -278,6 +293,57 @@ by; it is left as the system's name when that word is longer than a file name or
 is more than one word. A command that is not an interactive ssh or mosh session,
 or whose target cannot be told, has no `remote`. An ssh that runs a command
 (`ssh host uptime`) is not an interactive session.
+
+### activity
+
+What the terminal's stream says of the program that runs in it, as the server keeps
+it: the TLV block that is key 22 of `status` and key 6 of `state`, and no more than a
+server that reads what the program writes can tell (the records of its status
+(`OSC 7501`), the title (`OSC 0`, `OSC 2`), the bell, notifications (`OSC 9`, `OSC 777`)
+and the shell's marks (`OSC 133`)). It is always the whole of it: a key that is
+absent is nothing now, not "as before". Every key is optional.
+
+| key | value | meaning |
+|---|---|---|
+| 1 | block | `records`: the records the program keeps, each an entry with key 1 holding a record block (below). **The key is present, even with no entries, when the server knows the records, and absent when it does not**: a relay that took the place of another that told it nothing says nothing of them until a program reports, and a reader must not take that for "there are none" |
+| 2 | text | `title`: the title the program set for the terminal, at most 1024 bytes |
+| 3 | u8 | `command_running`: bit 0 is set while the shell says a command runs (`OSC 133` start, not yet end); written only when set |
+| 4 | u64 | `bells`: how many times the terminal rang (a `BEL` that ends no sequence); written only when not 0 |
+| 5 | u64 | `notices`: how many notifications programs asked for; written only when not 0 |
+| 6 | block | `notice`: the last of them: key 1 is its `title` (text, absent for `OSC 9`) and key 2 its `body` (text) |
+| 7 | u64 | `ended`: how many commands ended; written only when not 0 |
+| 8 | i32 | `exit`: the code the last command that ended reported; absent when it did not say |
+
+**A record** is the protocol of `OSC 7501` as the server read it, with what the server adds:
+
+| key | value | meaning |
+|---|---|---|
+| 1 | text | `id`: what the program called the record; empty for the one of the program itself |
+| 2 | text | `state`: `working`, `blocked`, `done`, `failed`, `idle`, or one that a later version knows; a reader shows or skips a state it does not know |
+| 3 | text | `kind`: what the record is for, when the program said |
+| 4 | u8 | `progress`: percent |
+| 5 | text | `app`: the program that reported it, as it said |
+| 6 | text | `effective_app`: `app`, or the one of the record it hangs under |
+| 7 | text | `title`: a line for a person |
+| 8 | text | `msg`: more words for a person |
+| 9 | u64 | `updated_at`: when it was last reported, in seconds since the Unix epoch of the server's clock |
+| 10 | u64 | `since`: when it came into the state it is in, on the same clock |
+| 11 | bytes | `owner`: the name of the program in the terminal's foreground when it was last reported (as `state` key 1) |
+
+The two times and the owner are the server's: it stamps them when it reads the report, so
+they are of the time of the report and not of whoever asks, but only for a record it saw reported. A
+record that was there when the server began (it took the place of another relay, and what the
+program reported came with the shell's marks) has none of the three, and a reader takes their absence
+as "not known". When many reports come between two looks they are told as one change: the
+counters say how many things happened, and only the last notification's words are told.
+
+The counters only grow while the server runs; a reader that sees one for the first time (a
+new connection, a new server, a record list that was not known) takes it as its base, and
+reads a later one as how much happened since. They can start again when the server is
+replaced by one that did not take the counts over (a relay from before them), and a reader
+must take a counter that went back as a base, not as an event. At most 64 KiB of records are told, the
+ones that fit, whole and in the order the server keeps them: no honest program comes near it, and
+a program that does is not able to make a `state` too big for a frame.
 
 ### features
 
@@ -402,6 +468,16 @@ rows of an alternate screen are the ones on it, and a trailing run of blank rows
 there like any other, which is for the reader to drop.
 
 **`wait`** has no payload. It is answered by `ended` (section 5).
+
+**`watch`** has no payload, and is served to a connection that has not attached as
+`wait` is, with `wait`'s end: the program's end is told to it as `ended`. Besides, the
+server sends it a `state` at once, and then another whenever what the terminal does
+differs from what it last said to any client (section 4, state), until the program ends.
+A server from before `watch` skips the message and says nothing, so a client that has had
+no `state` a moment after it cannot count on one: it has an older server. The server does
+not repeat a `watch` across a connection that is lost (a relay replaced by `upgrade` is
+one), and the bridge does it for the client that asked, as for `wait`: the new relay's first
+`state` tells what changed meanwhile.
 
 **`label`** carries the label as UTF-8 text and no more. A label is a name for a
 person to find a session by: free text of at most 64 bytes (bytes, not characters;
@@ -889,7 +965,7 @@ section 5 for one that names a session a `write` is waiting to be confirmed at),
 every session for its status and replies with the sessions that answered),
 `new` (it starts the session and replies `created` with its status), `label` (it
 sets or clears the label of the session) and `features` (a `features_reply`, at
-once). `write`, `read` and `wait` it forwards to the session.
+once). `write`, `read`, `wait` and `watch` it forwards to the session.
 
 - A `list` leaves out a socket nobody listens on (a session that was killed
   leaves its file behind) and reports a socket that takes connections but never
@@ -1030,10 +1106,10 @@ it lasts as long as the program does and no longer than the connection.
 
 **Driving a session without attaching.** A program or a person on the server can
 type to a session, read its screen and wait for its program to end without
-attaching to it: `write`, `read` and `wait` are served to a connection that has
+attaching to it, and see what its terminal does: `write`, `read`, `wait` and `watch` are served to a connection that has
 not sent `attach`, and a connection that sends them is not counted as attached (it
-is not in `clients` of `status`, it is sent no `output`, no `state`, and it does
-not stand in for a client's terminal). Nothing about the session changes because
+is not in `clients` of `status`, it is sent no `output`, no `state` (but for the one that
+sent `watch`), and it does not stand in for a client's terminal). Nothing about the session changes because
 one is there: while no client is attached the server goes on answering the
 questions the program asks its terminal, whoever is driving it, and a client that
 attaches meanwhile answers its own as always (section 5, Questions nobody
@@ -1055,6 +1131,15 @@ answers).
   program has written that the server has read so far, so the text is of the
   screen as of the answer and the `offset` says which. It never changes the screen
   or what the server tells a client.
+- *Watching.* `watch` is the `wait` that also tells what the terminal does: the server
+sends the connection a `state` when it arrives and each time what it says differs from what it
+last said (the program in front, the status records, the title, the size, a bell or a
+notification, a command that starts or ends), without the connection attaching or being counted
+as attached: the server answers the program's questions as ever (Questions nobody answers) and
+looks at the terminal for it when it has no client attached. The output of the program is
+not sent, and does not change the state unless it says something of itself. It ends with the
+program (`ended`), and is lost with the connection, a relay replaced by `upgrade`
+included; the bridge asks again of the new relay for a client that asked through it.
 - *Waiting.* `wait` is answered with `ended` once the program has ended and the
   last of what it wrote has reached the screen, so a `read` that follows sees the
   end of the output; when the program ended already, at once. It is the same
@@ -1176,6 +1261,11 @@ and the app. The program is the *sender*, the app is the bridge's *client*.
 - Anything else is a new version. The bytes of every message of every shipped
   version are kept as fixtures that a test reads and compares in both
   directions; a fixture is never edited.
+- What `watch` and `activity` added is of this kind: a new kind (0x14) and new keys,
+  with fixtures of their own. A reader from before skips both, so it reads every
+  message it read and no more; a server from before skips `watch` and answers none, and
+  a `state` or a `status` from it has no `activity`, which a reader says as "not known",
+  never as "there is nothing".
 
 ## 8. The profile protocol (`kablo profile`)
 

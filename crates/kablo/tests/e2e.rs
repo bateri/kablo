@@ -266,6 +266,97 @@ fn a_dead_ssh_client_costs_nothing_and_the_next_connection_resumes_at_its_offset
     server.clean_up(&prefix);
 }
 
+/// The states a bridge has been told of session `id`, the last one last.
+fn states_of(bridge: &Bridge, id: &str) -> Vec<kablo_proto::v1::TerminalState> {
+    bridge
+        .sessions
+        .get(id)
+        .map(|seen| seen.states.clone())
+        .unwrap_or_default()
+}
+
+fn record_state(state: &kablo_proto::v1::TerminalState, record: &str) -> Option<String> {
+    state
+        .activity
+        .as_ref()?
+        .records
+        .as_ref()?
+        .iter()
+        .find(|r| r.id == record)
+        .map(|r| r.state.clone())
+}
+
+#[test]
+#[ignore = "needs the sshd container of `make e2e`"]
+fn a_connection_that_watches_is_told_of_reports_again_after_the_ssh_connection_was_lost() {
+    use kablo_proto::v1::Stroke;
+    let server = server();
+    let prefix = prefix("watch");
+    let id = format!("{prefix}-0");
+    let (mut first, _) = server.bridge();
+    first
+        .try_new(
+            Some(&id),
+            &[
+                "/bin/sh",
+                "-c",
+                "IFS= read a; printf '\\033]7501;id=build:state=blocked\\007'; \
+                 IFS= read b; printf '\\033]7501;id=build:state=working\\007'; exec sleep 600",
+            ],
+        )
+        .expect("a session");
+    first.send(Some(&id), Message::Watch);
+    first.until("the first state", |b| !states_of(b, &id).is_empty());
+    first
+        .write(&id, vec![Stroke::text("a"), Stroke::text("\n")])
+        .unwrap();
+    first.until("the record that waits", |b| {
+        states_of(b, &id)
+            .last()
+            .and_then(|s| record_state(s, "build"))
+            .as_deref()
+            == Some("blocked")
+    });
+    let said = states_of(&first, &id).last().unwrap().clone();
+    let at = said.activity.as_ref().unwrap().records.as_ref().unwrap()[0].updated_at;
+    assert!(at.is_some());
+
+    // The ssh client dies; the session, and the program that reported, live on.
+    drop(first);
+    let start = Instant::now();
+    while server.count("kablo attach") > 0 {
+        assert!(start.elapsed() < PATIENCE, "the bridge outlived its login");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // A new connection watches again: it is told how things stand, and what comes next.
+    let (mut second, _) = server.bridge();
+    second.send(Some(&id), Message::Watch);
+    second.until("the state it is told at once", |b| {
+        !states_of(b, &id).is_empty()
+    });
+    let now = states_of(&second, &id)[0].clone();
+    assert_eq!(record_state(&now, "build").as_deref(), Some("blocked"));
+    assert_eq!(
+        now.activity.as_ref().unwrap().records.as_ref().unwrap()[0].updated_at,
+        at,
+        "the time is that of the report"
+    );
+    second
+        .write(&id, vec![Stroke::text("b"), Stroke::text("\n")])
+        .unwrap();
+    second.until("the record that works", |b| {
+        states_of(b, &id)
+            .last()
+            .and_then(|s| record_state(s, "build"))
+            .as_deref()
+            == Some("working")
+    });
+    assert!(second.errors.is_empty(), "{:?}", second.errors);
+    drop(second);
+    server.clean_up(&prefix);
+}
+
 #[test]
 #[ignore = "needs the sshd container of `make e2e`"]
 fn what_a_startup_file_prints_before_the_program_starts_does_not_matter() {

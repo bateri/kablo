@@ -10,6 +10,7 @@
 //! drive a session from the machine it runs on (`send`, `capture`, ...), which
 //! are in the pieces here.
 
+mod activity;
 pub mod app;
 pub mod bridge;
 pub mod cli;

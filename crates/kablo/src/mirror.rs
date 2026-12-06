@@ -104,10 +104,16 @@ pub(crate) struct ScreenState {
     history: usize,
     /// Reused to carry journal bytes to the screen.
     scratch: Vec<u8>,
+    /// What the screen's status and title were when [`ScreenState::observe`] last looked.
+    seen: (u64, u64),
+    /// Moves, under the lock, whenever the screen's status or title may have changed: the
+    /// relay reads it without the lock to know that it is worth taking ([`Core::version`]).
+    version: Arc<AtomicU64>,
 }
 
 impl ScreenState {
     pub(crate) fn new(screen: Screen, at: u64, last_reply: u64, history: usize) -> Self {
+        let seen = (screen.status().changes(), screen.title_serial());
         Self {
             screen,
             at,
@@ -115,7 +121,28 @@ impl ScreenState {
             last_reply,
             history,
             scratch: vec![0; SCREEN_CHUNK],
+            seen,
+            version: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Moves the version if what the screen says of the program's status or title is not what
+    /// it was when this last looked. The screen's own counters can start again with a screen
+    /// that is built anew; the version never goes back.
+    pub(crate) fn observe(&mut self) {
+        let now = (self.screen.status().changes(), self.screen.title_serial());
+        if now != self.seen {
+            self.seen = now;
+            self.version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// The screen goes on from `at` without what is between: what the program reported in it
+    /// is not known.
+    pub(crate) fn skip_to(&mut self, at: u64) {
+        self.at = at;
+        self.screen.status_unknown();
+        self.observe();
     }
 
     /// Gives the screen one piece of the journal it has not had.
@@ -156,6 +183,7 @@ impl ScreenState {
             Some(n) => {
                 self.screen.feed(self.scratch.get(..n).unwrap_or_default());
                 self.at += n as u64;
+                self.observe();
                 let replies = self.screen.take_replies();
                 if !replies.is_empty() && mode != Feed::Spent {
                     self.last_reply = self.last_reply.max(self.at);
@@ -174,9 +202,14 @@ impl ScreenState {
     /// Begins the screen again from what the ring still holds.
     pub(crate) fn restart(&mut self, journal: &Journal) {
         let (cols, rows) = self.screen.size();
+        let status = self.screen.status().clone();
         self.screen = Screen::new(cols, rows, self.history);
+        // What was counted stays counted, and what was reported is not known to be what the
+        // stream says from where this one begins.
+        self.screen.adopt_status(status);
         self.at = replay_start(journal, REPLAY_LIMIT);
         self.forgotten = 0;
+        self.observe();
     }
 
     /// Has the screen forget its scrollback if it stands at the journal's floor, where
@@ -208,6 +241,9 @@ pub(crate) struct Core {
     /// A copy of the state's `at`, for the relay to ask how far behind the screen is
     /// without the lock. It may be a little old; it is only a guide to when to catch up.
     parsed: AtomicU64,
+    /// A copy of the state's `version`: it moves when the screen's status or title may have
+    /// changed, so the relay takes the lock for them only then.
+    version: Arc<AtomicU64>,
     /// The worker waits on `wake` and says so, so that the relay notifies it only then.
     parked: AtomicBool,
     wake: Condvar,
@@ -221,6 +257,7 @@ impl Core {
     pub(crate) fn new(state: ScreenState, journal: Arc<Journal>) -> Arc<Core> {
         Arc::new(Core {
             parsed: AtomicU64::new(state.at),
+            version: Arc::clone(&state.version),
             state: Mutex::new(state),
             journal,
             parked: AtomicBool::new(false),
@@ -248,6 +285,12 @@ impl Core {
     /// How far the screen was last known to have got.
     pub(crate) fn parsed(&self) -> u64 {
         self.parsed.load(Ordering::Acquire)
+    }
+
+    /// A number that moves whenever the screen's status or title may have changed; equal
+    /// numbers say nothing changed in between. Read without the lock.
+    pub(crate) fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
     }
 
     /// Wakes the worker if it is parked: the relay has moved `answered` on. The fence
@@ -283,11 +326,12 @@ impl Core {
                     if lapped > SCREEN_RESTARTS {
                         // The screen goes on as it is, and is brought up by the relay's
                         // own catching up.
-                        state.at = self
+                        let at = self
                             .journal
                             .answered()
                             .unwrap_or(0)
                             .min(self.journal.total());
+                        state.skip_to(at);
                         lapped = 0;
                     } else {
                         state.restart(&self.journal);
@@ -364,6 +408,18 @@ impl Drop for Worker {
     }
 }
 
+/// The screen of a relay that begins, and the offset it reads the journal from. It does not
+/// know what the program reported before that offset: the note the relay before left says it
+/// (read when the warden says go), or nobody does.
+pub(crate) fn begin(cols: u16, rows: u16, history: usize, journal: &Journal) -> (Screen, u64) {
+    let mut screen = Screen::new(cols, rows, history);
+    let at = replay_start(journal, REPLAY_LIMIT);
+    if at != 0 {
+        screen.status_unknown();
+    }
+    (screen, at)
+}
+
 /// Where `last_reply` starts for a relay that feeds its screen from
 /// `replay_start` on: what it will not replay counts as answered, so does all
 /// of a journal that keeps no track of answers (an older warden's), and the
@@ -385,5 +441,102 @@ pub(crate) fn replay_start(journal: &Journal, limit: u64) -> u64 {
         0
     } else {
         journal.line_start_from(from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::MIN_CAPACITY;
+
+    fn state_over(journal: &Journal) -> ScreenState {
+        ScreenState::new(
+            Screen::new(80, 24, 10),
+            replay_start(journal, REPLAY_LIMIT),
+            0,
+            10,
+        )
+    }
+
+    fn core_with(journal: &Arc<Journal>) -> Arc<Core> {
+        Core::new(state_over(journal), Arc::clone(journal))
+    }
+
+    #[test]
+    fn the_version_moves_when_the_status_or_the_title_does_and_not_for_text() {
+        let journal = Arc::new(Journal::create(MIN_CAPACITY).unwrap());
+        let core = core_with(&journal);
+        let first = core.version();
+        let feed = |bytes: &[u8]| {
+            journal.append(bytes);
+            let mut state = core.lock();
+            while let Piece::Fed { .. } = state.feed_piece(&journal, Feed::Spent) {}
+        };
+        feed(b"plain text\r\n");
+        assert_eq!(core.version(), first, "text says nothing of the program");
+        feed(b"\x1b]7501;state=working\x07");
+        let reported = core.version();
+        assert_ne!(reported, first);
+        feed(b"\x1b]2;a title\x07");
+        let titled = core.version();
+        assert_ne!(titled, reported);
+        feed(b"\x07");
+        assert_ne!(core.version(), titled, "a bell counts");
+        let rung = core.version();
+        feed(b"more text\r\n");
+        assert_eq!(core.version(), rung);
+    }
+
+    #[test]
+    fn a_screen_that_begins_in_the_middle_of_the_stream_does_not_know_what_was_reported() {
+        let journal = Journal::create(MIN_CAPACITY).unwrap();
+        journal.append(b"\x1b]7501;state=working\x07\n");
+        let (screen, at) = begin(80, 24, 10, &journal);
+        assert_eq!(at, 0);
+        assert!(
+            screen.status().known(),
+            "all of the stream is there to read"
+        );
+        // A journal that has dropped its beginning.
+        let line = vec![b'x'; 99];
+        for _ in 0..(MIN_CAPACITY as usize / 100 + 8) {
+            journal.append(&line);
+            journal.append(b"\n");
+        }
+        let (screen, at) = begin(80, 24, 10, &journal);
+        assert!(at > 0);
+        assert!(!screen.status().known());
+    }
+
+    #[test]
+    fn a_screen_that_begins_again_keeps_what_was_counted_and_does_not_know_what_was_reported() {
+        let journal = Arc::new(Journal::create(MIN_CAPACITY).unwrap());
+        let core = core_with(&journal);
+        journal.append(b"\x1b]7501;state=working\x07\x07\x07");
+        let mut state = core.lock();
+        while let Piece::Fed { .. } = state.feed_piece(&journal, Feed::Spent) {}
+        let before = state.screen.status().clone();
+        assert!(before.known() && before.bells() == 2 && !before.records().is_empty());
+        let version = core.version();
+
+        state.restart(&journal);
+        let status = state.screen.status();
+        assert_eq!(status.bells(), 2, "what was counted stays counted");
+        assert!(
+            !status.known(),
+            "what was reported is not known to be there"
+        );
+        assert!(
+            status.changes() > before.changes(),
+            "the counter never goes back"
+        );
+        assert_ne!(core.version(), version);
+
+        // A skip ahead does the same: what is between is not read.
+        let mut state2 = state_over(&journal);
+        journal.append(b"\x1b]7501;state=working\x07");
+        state2.skip_to(journal.total());
+        assert!(!state2.screen.status().known());
+        assert_eq!(state2.at, journal.total());
     }
 }

@@ -129,6 +129,8 @@ pub const PRIMARY_DEVICE_ATTRIBUTES: &str = "\x1b[?62;22c";
 #[derive(Default)]
 struct Heard {
     title: Option<String>,
+    /// How many times the program set or reset the title.
+    titles: u64,
     replies: Vec<u8>,
 }
 
@@ -145,6 +147,10 @@ impl Recorder {
         self.lock().title.clone()
     }
 
+    fn titles(&self) -> u64 {
+        self.lock().titles
+    }
+
     fn take_replies(&self) -> Vec<u8> {
         std::mem::take(&mut self.lock().replies)
     }
@@ -154,8 +160,14 @@ impl EventListener for Recorder {
     fn send_event(&self, event: Event) {
         let mut heard = self.lock();
         match event {
-            Event::Title(title) => heard.title = Some(title),
-            Event::ResetTitle => heard.title = None,
+            Event::Title(title) => {
+                heard.title = Some(title);
+                heard.titles = heard.titles.wrapping_add(1);
+            }
+            Event::ResetTitle => {
+                heard.title = None;
+                heard.titles = heard.titles.wrapping_add(1);
+            }
             Event::PtyWrite(text) => {
                 let room = REPLY_LIMIT.saturating_sub(heard.replies.len());
                 let take = text.len().min(room);
@@ -234,6 +246,14 @@ impl Screen {
         self.tail.marks_mut().status_mut().forget();
     }
 
+    /// Takes the status of the screen this one replaces, when it begins again from a later
+    /// part of the stream and did not read what came between: the counters go on, and what the
+    /// program reported is not known ([`Status::known`]) until it reports again.
+    pub fn adopt_status(&mut self, status: Status) {
+        self.tail.marks_mut().set_status(status);
+        self.status_unknown();
+    }
+
     /// The shell's marks for the screen that comes after this one when the relay is replaced, all
     /// but the line the person is typing, and after them the program's status
     /// ([`Screen::take_marks`]). The status is written as sequences the marks' reader passes over,
@@ -291,6 +311,12 @@ impl Screen {
     /// The title as the program last set it.
     pub fn title(&self) -> Option<String> {
         self.heard.title()
+    }
+
+    /// How many times the program set or reset the title: a number that moves when the title
+    /// may have (without reading it).
+    pub fn title_serial(&self) -> u64 {
+        self.heard.titles()
     }
 
     /// The bytes the terminal answered with since the last call: what a program that
