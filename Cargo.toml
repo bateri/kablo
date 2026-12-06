@@ -46,9 +46,9 @@ alacritty_terminal = { path = "vendor/alacritty_terminal" }
 # in target/debug/deps, and a checkout gathered 292 000 (8 GB). With line tables only and split
 # debug info off nothing is kept beside the build. Backtrace frames lose file:line on macOS (a
 # panic's message still says where); `CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=packed` brings them back
-# for a run. Linux keeps its line tables in the binary, so `make linux` loses nothing.
-# Dependencies carry none at all: nobody steps through them, and without it a clean test build
-# of pencere (whose crates this one takes) was 7% smaller and 5% cheaper on top of the above.
+# for a run. Linux keeps the line tables of this workspace's crates in the binary. Everything
+# else carries none at all, the forks in vendor/ too (they are not members): nobody steps
+# through them, and without it a clean test build of pencere was 7% smaller and 5% cheaper.
 [profile.dev]
 debug = "line-tables-only"
 split-debuginfo = "off"
