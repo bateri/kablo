@@ -1,6 +1,6 @@
 //! The text the `bateri` command and the bateri app say to each other on kablo's app channel.
 //!
-//! **A request** is lines: `bateri 2`, then the verb (`place`, `ls`, `close`, `notify`, `message`, `haptic`, `sound`, `hotkey`, `focus`, `zoom`, `minimize`, `swap`, `move`, `resize`), then one
+//! **A request** is lines: `bateri 2`, then the verb (`place`, `ls`, `events`, `close`, `notify`, `message`, `haptic`, `sound`, `hotkey`, `focus`, `zoom`, `minimize`, `swap`, `move`, `resize`), then one
 //! `key value` line per argument — the key up to the first space, the value the rest of the
 //! line, verbatim. A value has no line break (nor any control character) because the line is
 //! the frame. Who asks is not in it; it is the terminal kablo names on the conversation's ticket.
@@ -67,6 +67,13 @@
 //! terminal of the computer the app runs on asks: the app refuses a server. It is not relayed. The
 //! five actions are the protocol's version 2: a sixth is a new verb, so that an app that does not
 //! have it says "is no verb" and the command tells the person to update bateri.
+//!
+//! **`events`** (with an optional `format`, as `ls` has) asks for the stream of what happens to the
+//! app's terminals and windows. The reply is `ok text` and then lines that the app goes on writing
+//! while it has any to tell: the conversation is open until the app ends it (or the command is
+//! interrupted), and the command prints each line when it is whole. The first line is the scene,
+//! what an `ls` of the same `format` would say, and each after it is a change to it. An app that does
+//! not know the verb says `error usage`, and the command tells the person to update bateri.
 //!
 //! **`browser`** and a word (`browser text`, `browser click`, ...) asks something of a browser that
 //! a pane's page holds, which the app asks of the helper that draws it ([`crate::browser`]: the
@@ -427,6 +434,9 @@ pub enum Request {
     Place(Place),
     /// Say what is open: the windows and tabs, then the terminals.
     Ls(Format),
+    /// Tell what happens to what is open, a line at a time and for as long as the conversation
+    /// lasts: the first line is what [`Request::Ls`] says, and each after it is a change.
+    Events(Format),
     /// Close a terminal: an agent's number, or — the one a request that names none means, the
     /// caller's own — the name kablo has for it, whatever that is (a terminal the bateri app opened
     /// before the numbers existed is `b-` and 32 digits).
@@ -878,6 +888,12 @@ impl Request {
             }
             Request::Ls(format) => {
                 out.push_str("ls\n");
+                if *format != Format::default() {
+                    push(&mut out, "format", format.word())?;
+                }
+            }
+            Request::Events(format) => {
+                out.push_str("events\n");
                 if *format != Format::default() {
                     push(&mut out, "format", format.word())?;
                 }
@@ -1491,15 +1507,22 @@ fn read_request<'a>(
                 words,
             }))
         }
-        "ls" => {
+        "ls" | "events" => {
             let fields = Fields::read(verb, lines, &["format"])?;
-            match fields.get("format") {
-                None | Some("text") => Ok(Request::Ls(Format::Text)),
-                Some("json") => Ok(Request::Ls(Format::Json)),
-                Some(other) => Err(Failure::usage(format!(
-                    "`format` is text or json, not `{other}`"
-                ))),
-            }
+            let format = match fields.get("format") {
+                None | Some("text") => Format::Text,
+                Some("json") => Format::Json,
+                Some(other) => {
+                    return Err(Failure::usage(format!(
+                        "`format` is text or json, not `{other}`"
+                    )));
+                }
+            };
+            Ok(if verb == "ls" {
+                Request::Ls(format)
+            } else {
+                Request::Events(format)
+            })
         }
         "close" => {
             let fields = Fields::read(verb, lines, &["terminal", "subject", "id"])?;
@@ -2060,6 +2083,8 @@ mod tests {
     const V2_PLACE_BARE: &str = "bateri 2\nplace\nterminal p9\n";
     const V2_LS: &str = "bateri 2\nls\n";
     const V2_LS_JSON: &str = "bateri 2\nls\nformat json\n";
+    const V2_EVENTS: &str = "bateri 2\nevents\n";
+    const V2_EVENTS_JSON: &str = "bateri 2\nevents\nformat json\n";
     const V2_CLOSE: &str = "bateri 2\nclose\nterminal p7\n";
     const V2_NOTIFY: &str = "bateri 2\nnotify\ntext The build is done: 3 tests failed\n";
     // An anchor that is no agent's number: the name of a terminal kablo has, whatever it is.
@@ -2768,6 +2793,8 @@ mod tests {
             (V2_PLACE_BARE, Request::Place(bare())),
             (V2_LS, Request::Ls(Format::Text)),
             (V2_LS_JSON, Request::Ls(Format::Json)),
+            (V2_EVENTS, Request::Events(Format::Text)),
+            (V2_EVENTS_JSON, Request::Events(Format::Json)),
             (V2_CLOSE, Request::Close(Anchor::of(Terminal(7)))),
             (
                 V2_CLOSE_MADE,
@@ -2848,6 +2875,25 @@ mod tests {
     }
 
     #[test]
+    fn events_is_its_own_verb_and_takes_a_format_and_nothing_else() {
+        assert_ne!(
+            Request::parse(V2_EVENTS),
+            Ok(Request::Ls(Format::Text)),
+            "not an `ls`"
+        );
+        assert!(
+            usage("bateri 2\nevents\nformat xml\n")
+                .text
+                .contains("text or json")
+        );
+        assert_eq!(usage("bateri 2\nevents\nlevel 3\n").kind, Kind::Usage);
+        assert_eq!(
+            usage("bateri 2\nevents\nformat json\nformat text\n").kind,
+            Kind::Usage
+        );
+    }
+
+    #[test]
     fn a_request_comes_back_the_way_it_went() {
         let requests = [
             Request::Place(place()),
@@ -2857,6 +2903,8 @@ mod tests {
                 ..bare()
             }),
             Request::Ls(Format::Json),
+            Request::Events(Format::Text),
+            Request::Events(Format::Json),
             Request::Close(Anchor::of(Terminal(120))),
             Request::Close(Anchor::parse("b-0123456789abcdef0123456789abcdef").expect("a name")),
             Request::Notify("two  spaces, and a trailing one ".to_owned()),

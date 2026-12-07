@@ -433,7 +433,11 @@ fn send_capture_and_wait_for_a_pane_of_a_server_are_relayed_there_and_keep_their
         vars: &[],
     });
     assert_eq!(said.status, 0, "{}", said.err);
-    assert_eq!(app.told, [ssh_text("@local")]);
+    // The command is run here, and a capture that is blank asks which panes show a view.
+    assert_eq!(
+        app.told,
+        [ssh_text("@local"), "bateri 2\nls\nformat json\n".to_owned()]
+    );
 
     // A malformed address is no pane, and an unreachable server is the bateri app's word.
     let said = app.run_in("p40", &["capture", "p9@pr od"]);

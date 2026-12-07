@@ -147,11 +147,46 @@ fn a_connection_that_watches_is_told_at_once_and_when_a_program_reports_and_not_
     type_line(&mut watcher, "d");
     watcher.until("the end", |c| c.ended.is_some());
     assert_eq!(watcher.ended, Some(Exit::Code(3)));
+    // A program that said nothing since it was last told of leaves nothing in its terminal.
     assert_eq!(
         watcher.states.last().unwrap(),
         &TerminalState::default(),
         "nothing is left in the terminal of a program that has ended"
     );
+}
+
+#[test]
+fn what_a_program_says_as_it_ends_is_told_before_its_end() {
+    let mut env = Env::new();
+    let id = env.start(
+        "watch-last-words",
+        &[
+            "--",
+            "/bin/sh",
+            "-c",
+            "IFS= read a; printf '\\033]7501;id=build:state=done\\007\\033]9;bye\\007'; exit 2",
+        ],
+    );
+    let mut watcher = env.connect(&id);
+    watcher.send(Message::Watch);
+    watcher.until("the first state", |c| !c.states.is_empty());
+    type_line(&mut watcher, "a");
+    watcher.until("the end", |c| c.ended.is_some());
+    assert_eq!(watcher.ended, Some(Exit::Code(2)));
+    let last = watcher.states.last().unwrap();
+    assert_eq!(
+        record(last, "build").map(|r| r.state.as_str()),
+        Some("done"),
+        "{last:?}"
+    );
+    assert_eq!(activity(last).notices, 1);
+    assert_eq!(
+        activity(last).notice.as_ref().map(|n| n.body.as_str()),
+        Some("bye")
+    );
+    // And a status of the ended session says the same.
+    let status = watcher.status();
+    assert_eq!(status.activity.as_ref().unwrap().notices, 1);
 }
 
 #[test]

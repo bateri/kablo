@@ -16,7 +16,7 @@ use super::machine;
 use super::words::{
     KINDS, address, check_id, check_label, clean, is_kind, is_terminal, reads_as_id, wrong_kind,
 };
-use super::{Asked, Ctx, Done, Exit, Io, failure, finish, json_name, unread};
+use super::{Asked, Ctx, Done, Exit, Io, Words, failure, finish, json_name, unread};
 use crate::{cli, drive};
 
 /// The mistake of a word that is no pane: it says how to name one and lists the panes there are.
@@ -1177,6 +1177,17 @@ fn is_key(word: &str) -> bool {
 /// The word of a command that names a terminal as an ID (never a label), which kablo would take
 /// for the session of any name: the first that is no option nor the value of one.
 fn first_target(io: &mut Io<'_>, words: &[String]) -> Result<bool, Exit> {
+    match target_word(words) {
+        Some(word) => {
+            need_terminal(io, word)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// The first word that is no option nor the value of one.
+fn target_word(words: &[String]) -> Option<&String> {
     let mut skip = false;
     for word in words {
         if skip {
@@ -1184,11 +1195,10 @@ fn first_target(io: &mut Io<'_>, words: &[String]) -> Result<bool, Exit> {
         } else if word == "--history" || word == "--for" {
             skip = true;
         } else if !word.starts_with('-') {
-            need_terminal(io, word)?;
-            return Ok(true);
+            return Some(word);
         }
     }
-    Ok(false)
+    None
 }
 
 /// When the first word of a command is a pane of another machine (`p9@prod`), the command is run
@@ -1269,7 +1279,47 @@ pub fn capture(ctx: &Ctx, io: &mut Io<'_>, rest: &[OsString], words: &[String]) 
         return done;
     }
     first_target(io, words)?;
-    finish(drive::capture(rest, io.out, io.err))
+    // What it prints is held until it is all there: a capture that is blank may be of a pane that
+    // shows a view, which is said after it.
+    let mut text = Vec::new();
+    let mut code = drive::capture(rest, &mut text, io.err);
+    // As the capture itself writes it: a reader that went away is 141, and a write that fails
+    // is said and is 1.
+    match io.out.write_all(&text).and_then(|()| io.out.flush()) {
+        Ok(()) => {}
+        Err(_) if code != 0 => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => code = drive::EXIT_PIPE,
+        Err(e) => {
+            io.say(&format!("cannot write the output: {e}"));
+            code = drive::EXIT_TROUBLE;
+        }
+    }
+    // Not for the words of another machine's app (`--hex`), which the command runs there: the
+    // app asked is not that machine's, and a pane of the same number is another pane.
+    if code == 0
+        && ctx.words() == Words::Own
+        && text.iter().all(u8::is_ascii_whitespace)
+        && let Some(pane) = target_word(words)
+    {
+        point_to_view(ctx, io, pane);
+    }
+    finish(code)
+}
+
+/// A pane that shows a view has no text to capture: what it shows is read with `view`. Where the
+/// capture came out blank, the app is asked which panes show one (the `view` of `ls --json`) and a
+/// line on standard error says so. Nothing is said where no app is connected or it cannot say, and
+/// the status is the capture's either way.
+fn point_to_view(ctx: &Ctx, io: &mut Io<'_>, pane: &str) {
+    let Ok(Asked::Reply(Reply::Text(listing))) = ctx.ask(&Request::Ls(Format::Json)) else {
+        return;
+    };
+    if json::shows_a_view(listing.as_bytes(), pane) == Some(true) {
+        let pane = clean(pane);
+        io.say(&format!(
+            "{pane} shows a view and not a terminal: read it with bateri view {pane}"
+        ));
+    }
 }
 
 pub fn wait(ctx: &Ctx, io: &mut Io<'_>, rest: &[OsString], words: &[String]) -> Done {

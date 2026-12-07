@@ -37,9 +37,17 @@ section is not released.
   when the program reported none, `null` when the session cannot tell). A client that sends the new `watch` message is
   told when they change, and when the program ends, like one that is attached, though it attaches to nothing; a program
   that only writes text changes none of it. The messages are described in `docs/PROTOCOL.md` (`watch`, `activity`).
+- **`bateri events [--json]`** prints what happens to your bateri's terminals and windows, a line at a time as it
+  happens, until you stop it. The first line is what `bateri ls` shows now and each line after it is a change. A
+  bateri that does not have it yet says so and asks you to update.
+- **`bateri capture`** of a pane that shows a view (a page, not a terminal) used to print nothing and say nothing; it
+  now says on standard error that `bateri view PANE` reads it. What it prints and how it exits do not change.
 
 ### Changed
 
+- **`bateri --help` is the usage of every command and nothing else; `bateri help COMMAND` (or `bateri COMMAND --help`)
+  says one command's usage and what it does, and `bateri help ids` says how panes, tabs, groups and windows are
+  named.** A word that is no command is a mistake with `--help` as without it.
 - Release binaries are built on GitHub's machines, each Linux one natively on
   its own architecture, and the Linux ones carry GitHub's attestation of where
   they were built: `gh attestation verify kablo-$v-$t -R bateri/kablo`.

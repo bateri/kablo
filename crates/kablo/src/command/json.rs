@@ -29,6 +29,22 @@ pub fn string_field(input: &[u8], field: &str) -> Option<String> {
     found
 }
 
+/// Whether the terminal `id` of a `bateri ls --json` listing shows a view and not a terminal: the
+/// row of `terminals` that has that `id` says so with a `view` that is a word (`native`, `web`).
+/// `Some(false)` is a row that has none (`null`, or the key left out); `None` is a document that is
+/// no listing, as [`string_field`] reads one, or one with no such row.
+pub fn shows_a_view(input: &[u8], id: &str) -> Option<bool> {
+    let mut reader = Reader {
+        bytes: std::str::from_utf8(input).ok()?.as_bytes(),
+        at: 0,
+    };
+    reader.blank();
+    let found = reader.listing(id)?;
+    reader.blank();
+    (reader.at == reader.bytes.len()).then_some(())?;
+    found
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -100,6 +116,116 @@ impl Reader<'_> {
                 b'}' => {
                     self.at += 1;
                     return Some(found);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// A listing, from its `{`: of its members only `terminals` is looked through, for the row
+    /// that is `id`. `Some(None)` is a listing with no such row.
+    fn listing(&mut self, id: &str) -> Option<Option<bool>> {
+        self.eat(b'{')?;
+        let mut found = None;
+        self.blank();
+        if self.peek()? == b'}' {
+            self.at += 1;
+            return Some(found);
+        }
+        loop {
+            self.blank();
+            let key = self.string()?;
+            self.blank();
+            self.eat(b':')?;
+            self.blank();
+            if key == "terminals" && self.peek()? == b'[' {
+                found = self.rows(1, id)?.or(found);
+            } else {
+                self.skip(0)?;
+            }
+            self.blank();
+            match self.peek()? {
+                b',' => self.at += 1,
+                b'}' => {
+                    self.at += 1;
+                    return Some(found);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// The rows, from the `[`: whether the first that is `id` shows a view.
+    fn rows(&mut self, depth: usize, id: &str) -> Option<Option<bool>> {
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        self.eat(b'[')?;
+        self.blank();
+        let mut found = None;
+        if self.peek()? == b']' {
+            self.at += 1;
+            return Some(found);
+        }
+        loop {
+            self.blank();
+            if self.peek()? == b'{' {
+                let (row, view) = self.row(depth + 1)?;
+                if found.is_none() && row.as_deref() == Some(id) {
+                    found = Some(view);
+                }
+            } else {
+                self.skip(depth)?;
+            }
+            self.blank();
+            match self.peek()? {
+                b',' => self.at += 1,
+                b']' => {
+                    self.at += 1;
+                    return Some(found);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// One row, from its `{`: its `id` when that is a string, and whether its `view` is one.
+    fn row(&mut self, depth: usize) -> Option<(Option<String>, bool)> {
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        self.eat(b'{')?;
+        let (mut id, mut view) = (None, false);
+        self.blank();
+        if self.peek()? == b'}' {
+            self.at += 1;
+            return Some((id, view));
+        }
+        loop {
+            self.blank();
+            let key = self.string()?;
+            self.blank();
+            self.eat(b':')?;
+            self.blank();
+            if self.peek()? == b'"' && (key == "id" || key == "view") {
+                let text = self.string()?;
+                if key == "id" {
+                    id = Some(text);
+                } else {
+                    view = true;
+                }
+            } else {
+                if key == "view" {
+                    view = false;
+                }
+                self.skip(depth)?;
+            }
+            self.blank();
+            match self.peek()? {
+                b',' => self.at += 1,
+                b'}' => {
+                    self.at += 1;
+                    return Some((id, view));
                 }
                 _ => return None,
             }
@@ -283,6 +409,51 @@ mod tests {
             field("{\"text\":\"é — 😀 \u{202e}\"}").as_deref(),
             Some("é — 😀 \u{202e}")
         );
+    }
+
+    fn view_of(input: &str, id: &str) -> Option<bool> {
+        shows_a_view(input.as_bytes(), id)
+    }
+
+    #[test]
+    fn a_listing_says_which_pane_shows_a_view() {
+        let listing = r#"{"windows":[{"id":"w1","tabs":[{"id":"t1","tree":{"id":"p7"}}]}],"terminals":[
+            {"id":"p4","name":"p4","view":null,"title":"zsh"},
+            {"view":"native","id":"p7","status":[{"id":"","state":"working"}]},
+            {"id":"p9@prod","machine":"prod","view":"web"},
+            {"id":null,"view":"web"},
+            {"id":"p11"}
+        ],"caller":"p4"}"#;
+        assert_eq!(view_of(listing, "p4"), Some(false));
+        assert_eq!(view_of(listing, "p7"), Some(true));
+        assert_eq!(view_of(listing, "p9@prod"), Some(true));
+        assert_eq!(
+            view_of(listing, "p11"),
+            Some(false),
+            "a row with no view says none"
+        );
+        // No such row, and nothing under another key is a row.
+        assert_eq!(view_of(listing, "p9"), None);
+        assert_eq!(view_of(listing, "t1"), None);
+        assert_eq!(view_of(r#"{"windows":null}"#, "p4"), None);
+        assert_eq!(view_of(r#"{"terminals":[]}"#, "p4"), None);
+        assert_eq!(view_of(r#"{}"#, "p4"), None);
+    }
+
+    #[test]
+    fn a_listing_that_is_not_all_there_says_nothing() {
+        for bad in [
+            "",
+            "[]",
+            r#"{"terminals":[{"id":"p4","view":"web"}"#,
+            r#"{"terminals":[{"id":"p4","view":"web"},]}"#,
+            r#"{"terminals":[{"id":"p4","view":"web"}]} x"#,
+            r#"{"terminals":[{"id":"p4" "view":"web"}]}"#,
+        ] {
+            assert_eq!(view_of(bad, "p4"), None, "{bad}");
+        }
+        let deep = format!("{{\"terminals\":{}", "[".repeat(100));
+        assert_eq!(view_of(&deep, "p4"), None);
     }
 
     #[test]

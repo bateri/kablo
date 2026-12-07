@@ -281,7 +281,9 @@ something it is told of: a label that is changed while the session is idle is
 told at the next look.
 When the program ends the server sends a `state` with nothing in it (unless the
 clients were told that already) before `ended`: a password that was being asked
-for, or an ssh session, is over with it.
+for, or an ssh session, is over with it. What the program's stream said after the
+last look (a report, a notice: said too late for any look) is not lost with it: that
+`state` carries the `activity` when it is not what the clients were last told.
 
 The server tells a client what it needs to show the program and to know when a
 password is being asked for, and no more. `remote` is a target and nothing of
@@ -319,7 +321,7 @@ absent is nothing now, not "as before". Every key is optional.
 | key | value | meaning |
 |---|---|---|
 | 1 | text | `id`: what the program called the record; empty for the one of the program itself |
-| 2 | text | `state`: `working`, `blocked`, `done`, `failed`, `idle`, or one that a later version knows; a reader shows or skips a state it does not know |
+| 2 | text | `state`: `working`, `blocked`, `done`, `error`, `idle`, or one that a later version knows; a reader shows or skips a state it does not know |
 | 3 | text | `kind`: what the record is for, when the program said |
 | 4 | u8 | `progress`: percent |
 | 5 | text | `app`: the program that reported it, as it said |
@@ -343,7 +345,8 @@ reads a later one as how much happened since. They can start again when the serv
 replaced by one that did not take the counts over (a relay from before them), and a reader
 must take a counter that went back as a base, not as an event. At most 64 KiB of records are told, the
 ones that fit, whole and in the order the server keeps them: no honest program comes near it, and
-a program that does is not able to make a `state` too big for a frame.
+a program that does is not able to make a `state` too big for a frame. A server keeps at most 256
+records, and a reader takes the first 256 of a list and skips the rest.
 
 ### features
 

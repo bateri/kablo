@@ -206,9 +206,12 @@ impl Status {
         }
     }
 
-    /// The screen does not know what was reported before.
+    /// The screen does not know what was reported before: what it kept of it is not kept, since
+    /// the part of the stream it did not read may have taken any of it away, and the report
+    /// that makes the records known again is not to bring those back with it. The counters go on.
     pub(crate) fn forget(&mut self) {
-        if self.known {
+        let emptied = self.records.forget();
+        if self.known || emptied {
             self.known = false;
             self.changed();
         }
@@ -254,12 +257,18 @@ impl Status {
                     self.changed();
                 }
             }
+            // The end of a command that was not running is no end of a command: a shell that
+            // says it at every prompt (the first one, and one after an empty line) ends none.
             b"D" if ours => {
-                self.running = false;
-                self.ended = self.ended.wrapping_add(1);
-                self.exit = code;
-                self.records.prompt();
-                self.changed();
+                if self.running {
+                    self.running = false;
+                    self.ended = self.ended.wrapping_add(1);
+                    self.exit = code;
+                    self.changed();
+                }
+                if self.records.prompt() {
+                    self.changed();
+                }
             }
             b"A" if ours => {
                 if self.running {

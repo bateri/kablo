@@ -3610,13 +3610,16 @@ fn a_reader_of_an_activity_skips_what_it_does_not_know_and_refuses_what_is_cut_o
     ] {
         assert!(Activity::from_block(bad).is_err(), "{bad:?}");
     }
-    // More records than a relay keeps is not what a relay says.
+    // More records than a reader takes are skipped, and the rest is read.
     let empty_record = [0u8, 1, 0, 0, 0, 0];
     let many: Vec<u8> = empty_record.iter().copied().cycle().take(6 * 257).collect();
     let mut block = vec![0, 1];
     block.extend_from_slice(&(many.len() as u32).to_be_bytes());
     block.extend_from_slice(&many);
-    assert!(Activity::from_block(&block).is_err());
+    assert_eq!(
+        Activity::from_block(&block).unwrap().records.unwrap().len(),
+        256
+    );
     let fits: Vec<u8> = empty_record.iter().copied().cycle().take(6 * 256).collect();
     let mut block = vec![0, 1];
     block.extend_from_slice(&(fits.len() as u32).to_be_bytes());

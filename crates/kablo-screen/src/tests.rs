@@ -1870,6 +1870,27 @@ fn a_full_reset_takes_the_records_and_not_the_counters() {
 }
 
 #[test]
+fn the_end_of_a_command_that_was_not_running_is_no_end_of_a_command() {
+    let mut screen = screen(80, 24);
+    // A shell that says `D` at each prompt, the first and the one after an empty line, ends none.
+    screen.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;D;0\x07\x1b]133;A\x07");
+    let status = screen.status();
+    assert_eq!(
+        (status.running(), status.ended(), status.exit()),
+        (false, 0, None)
+    );
+    // What a prompt takes is still taken.
+    screen.feed(b"\x1b]7501;state=working\x07\x1b]133;D;0\x07");
+    assert!(screen.status().records().is_empty());
+    screen.feed(b"\x1b]133;C\x07\x1b]133;D;2\x07");
+    let status = screen.status();
+    assert_eq!(
+        (status.running(), status.ended(), status.exit()),
+        (false, 1, Some(2))
+    );
+}
+
+#[test]
 fn what_is_not_known_is_not_an_empty_list_until_a_program_reports() {
     let mut screen = screen(80, 24);
     assert!(
@@ -2056,11 +2077,13 @@ fn the_status_a_relay_left_is_the_status_of_the_one_that_takes_its_place() {
     assert!(!after.status().known());
     assert_eq!(
         after.status().records().len(),
-        2,
-        "what it knew is not lost"
+        0,
+        "what was kept when it stopped knowing is not kept: a report that makes the records known \
+         again does not bring back what the part it did not read may have taken away"
     );
     after.feed(b"\x1b]7501;state=idle:id=x\x07");
     assert!(after.status().known());
+    assert_eq!(after.status().records().len(), 1);
 }
 
 #[test]

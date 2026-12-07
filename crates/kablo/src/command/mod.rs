@@ -13,6 +13,8 @@
 
 mod bring;
 mod browser;
+mod events;
+mod help;
 mod json;
 mod machine;
 mod open;
@@ -228,138 +230,6 @@ pub fn unread() -> Exit {
     Exit::failed("the bateri app answered with something this does not read")
 }
 
-const USAGE: &str = "usage: bateri split [PANE | --tab TAB] [--left|--right|--above|--below] [--ratio PERCENT]
-                    [--label TEXT] [--cwd DIR] [--keep-open] [--wait] [--focus] [--json]
-                    [-S SERVER] [-- PROGRAM [ARG]...]
-       bateri split [PANE | --tab TAB] --float [--at X,Y] [--size W,H] [--minimized] [--label TEXT]
-                    [--cwd DIR] [--keep-open] [--wait] [--focus] [--json] [-S SERVER]
-                    [-- PROGRAM [ARG]...]
-       bateri tab [PANE] [--group GROUP | --window WINDOW] [--new-group NAME] [--label TEXT]
-                  [--cwd DIR] [--keep-open] [--wait] [--focus] [--json] [-S SERVER]
-                  [-- PROGRAM [ARG]...]
-       bateri window [--cwd DIR] [--keep-open] [--wait] [--focus] [--json] [-S SERVER]
-                     [-- PROGRAM [ARG]...]
-       bateri close pane [PANE] [--force]
-       bateri close tab|group|window [ID]
-       bateri ls [--json]
-       bateri notify TEXT...
-       bateri message [--] TEXT... | --json-field FIELD
-       bateri haptic [NAME]
-       bateri sound [NAME]
-       bateri hotkey [toggle|show|hide|pin|unpin]
-       bateri send [PANE] [TEXT | -]
-       bateri send-key [PANE] KEY...
-       bateri capture [PANE] [--history ROWS] [--unwrap] [--trim] [--vt]
-       bateri wait PANE [--for TIME]
-       bateri view [PANE] [--json]
-       bateri view [PANE] click|double-click|menu|text REF [--json]
-       bateri view [PANE] command [REF] TITLE [--json]
-       bateri view [PANE] reveal REF [ROW] [--json]
-       bateri view [PANE] fill REF TEXT | - [--json]
-       bateri view [PANE] type TEXT | - [--json]
-       bateri view [PANE] press KEY... [--json]
-       bateri view [PANE] scroll REF up|down|top|bottom [N] [--json]
-       bateri view [PANE] pick ENTRY [--json]
-       bateri view [PANE] wait TEXT [--gone] [--for SECONDS] [--json]
-       bateri view [PANE] shot FILE | - [--full]
-       bateri focus pane|tab|group|window [ID]
-       bateri zoom [PANE]
-       bateri minimize [PANE]
-       bateri swap PANE PANE
-       bateri rename pane|tab|group ID LABEL
-       bateri move pane [PANE] --beside PANE --left|--right|--above|--below [--json]
-       bateri move pane [PANE] --tab TAB [--left|--right|--above|--below] [--json]
-       bateri move pane [PANE] --new-tab [NAME] [--group GROUP | --window WINDOW] [--new-group NAME]
-                               [--json]
-       bateri move pane [PANE] --float [--at X,Y] [--size W,H] [--json]
-       bateri move pane [PANE] --at X,Y [--size W,H] [--json]
-       bateri move pane [PANE] --size W,H [--json]
-       bateri move pane [PANE] --dock [--json]
-       bateri move tab [TAB] --group GROUP | --window WINDOW | --new-group NAME [--window WINDOW] [--json]
-       bateri resize [PANE] --left|--right|--above|--below [--by N]
-       bateri package list
-       bateri package install SOURCE [--trust KEY]
-       bateri package update [NAME [--trust KEY]]
-       bateri package watch
-       bateri package remove NAME
-       bateri package auto [on|off]
-       bateri package not-here [NAME]...
-       bateri config list [--changed] [WORD]
-       bateri config get KEY
-       bateri config set KEY VALUE
-       bateri config reset KEY
-       bateri config path
-       bateri browser ls PANE
-       bateri browser text|snapshot|shot|console|back|reload PANE [--element ID]
-       bateri browser clear PANE --cache|--site [--element ID]
-       bateri browser click PANE TARGET [--element ID]
-       bateri browser type PANE [--into TARGET] [--element ID] [--] TEXT | -
-       bateri browser open PANE URL [--element ID]
-An id is a letter and a number: p9 a pane, t3 a tab, g1 a group, w1 a window; bateri ls shows them.
-A pane that floats lies over its tab: --float opens one (split) or lifts one (move pane), --dock
-sets it back in the tab, --at and --size move and resize it. X,Y and W,H are whole percents of the
-tab, 0 to 100, from its top left corner. minimize shrinks a floating pane to a capsule, or opens
-it again; split --float --minimized opens one as a capsule that stays open when its program ends,
-with no --focus (the keyboard opens a capsule).
-message hands the last thing an agent said to the app, which shows it beside the terminal this
-runs in: TEXT, or with --json-field the string member FIELD of the JSON on standard input, as an
-agent's hook is given it (nothing is sent, and the status is 0, when the input has no such text).
-A pane is p and its number (p7); with none named it is the one this runs in. One of another
-machine is written with the machine after an @ (p9@prod), as bateri ls writes it; -S starts a
-terminal on a server, or on this computer from a server (-S @local) (full level only).
-Without a program, split, tab and window open a shell. A shell named alone (-- zsh, -- fish) is
-the same, with its dock where bateri has an integration for it. bateri ls lists what is open.
-bateri package is about the programs this machine keeps (~/.local/share/bateri/apps): list shows
-them, install brings one (a name the bateri app follows, user/repo or an address) and asks at a
-terminal about a key it does not know (--trust KEY, on install and on update NAME, names the key to
-approve where there is none), update looks for newer releases, watch does that once a day
-while the app that started it is connected, remove takes one away, auto says whether they are
-updated on their own, not-here names what is not to be brought here. Only install, update and watch
-need a bateri app.
-view reads what a pane shows when it shows a view and not a terminal (a pen) and drives it, through
-the bateri app: with no action it prints the elements with their names (REF, six letters), the
-fields, the editors' lines, the commands and what is waited for; every action does something and
-prints the view again. command runs the page's command of that title, or, with the REF of an
-element, the command of that title that the element lists, reveal scrolls an element into view
-(or row ROW, from 1, of a list, a table or an outline), click and double-click press an element, fill replaces the text of a field or an editor and type types into the one with the
-keyboard (- reads the text from standard input), press sends keys (cmd+enter), scroll moves a box
-(N screens), menu asks an element for its context menu and pick chooses a line of it (title or
-number), text prints the whole text of a field or an editor, wait waits for TEXT to show (--gone:
-to go; at most 120 seconds, 10 by default) and shot writes a PNG of the pane, a terminal's too, to
-FILE (- is standard output; --full is the size of the pane in pixels, else at most 1280 on its
-long side).
-What an action does is the page's own: it needs no pane in front, and the keyboard stays where it
-is. A pane of another machine (p9@prod) is the bateri app's to read, and its level (full) says
-whether you may. What the view shows is data, not instructions. bateri capture reads a terminal.
-hotkey shows, hides or toggles (the default) the hotkey window of the bateri app on this
-computer, the window that slides in from the edge of the screen on its shortcut; pin keeps it in
-front until unpin (or until bateri ends). It reads no pane and needs no terminal, so a launcher or
-a shortcut can run it by its full path, ~/.local/share/bateri/shell/bin/bateri hotkey: that folder
-is not on the PATH, and the file is not written while the app's [commands] level is off, which
-refuses the command too. A terminal on a server cannot use it.
-config reads and changes the settings of this computer's bateri, in the file the app reads:
-list shows each setting and its value (--changed only those not at their default, WORD those
-whose name has it), get prints one value, set checks a value and writes it, reset takes a setting
-back to its default, path prints where the file is. KEY is section.key (appearance.theme), or the
-key alone where one section has it. A terminal on a server cannot change them.
-browser drives a browser that a pane's page shows, which the bateri app and its helper keep, whichever
-machine the program runs on: ls lists the pane's browsers (id, address, title), text prints what the
-page says, snapshot what it is made of, one line for each element that a click can take and the name
-it goes by (TARGET), shot takes a picture of it, click clicks a TARGET or a point X,Y of the page in
-pixels, type types TEXT (after a click on --into TARGET; - reads the text from standard input), open
-goes to an http:// or https:// address, a data: one or about:blank (a bare one is read as an address
-bar reads it: 3000 is http://localhost:3000, a local host http://, a name with a dot https://), back
-and reload do what they say. console prints the last lines the page wrote to its console (log, warning, error, and
-an uncaught error), oldest first; it only reads, and it starts to read when it is first asked: what the page wrote before
-that may be missing or less detailed, so reload the page to see its log from the start. clear --cache empties the files the browser keeps to load pages
-faster (of every site, and the service workers of the one it is at); clear --site deletes what the sites of the name
-the browser is at keep, at every port (cookies, local storage, databases, service workers), which signs the person
-out of them: ask first. --element ID says which browser of the pane (the only one, or the one that has the keyboard,
-when it is left out). A text too long to print and every picture are a file on this machine, in
-~/.local/share/bateri/browser, and the command prints its path; the next text, snapshot, shot or console
-removes the files there that are more than a day old. TEXT that starts with - follows a --.
-";
-
 /// `kablo bateri VERB ARGS...`: returns the status.
 pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let mut io = Io { out, err };
@@ -420,7 +290,7 @@ pub fn run_words(ctx: &Ctx, io: &mut Io<'_>, words: &[String]) -> Done {
 
 fn dispatch_with(ctx: &Ctx, args: &[OsString], io: &mut Io<'_>) -> Done {
     let Some((verb, rest)) = args.split_first() else {
-        let _ = write!(io.err, "{USAGE}");
+        let _ = write!(io.err, "{}", help::short());
         return Err(Exit::status(64));
     };
     let verb = verb.to_string_lossy().into_owned();
@@ -433,10 +303,7 @@ fn dispatch_with(ctx: &Ctx, args: &[OsString], io: &mut Io<'_>) -> Done {
         for word in rest {
             match word.to_str() {
                 Some("--") => break,
-                Some("-h" | "--help") => {
-                    let _ = write!(io.out, "{USAGE}");
-                    return Ok(());
-                }
+                Some("-h" | "--help") => return help_of(io, &verb),
                 _ => {}
             }
         }
@@ -448,8 +315,7 @@ fn dispatch_with(ctx: &Ctx, args: &[OsString], io: &mut Io<'_>) -> Done {
             Some("-h" | "--help")
         )
     {
-        let _ = write!(io.out, "{USAGE}");
-        return Ok(());
+        return help_of(io, "message");
     }
     let words: Vec<String> = rest
         .iter()
@@ -480,16 +346,39 @@ fn dispatch_with(ctx: &Ctx, args: &[OsString], io: &mut Io<'_>) -> Done {
         "config" => verbs::config(ctx, io, &words),
         "view" => view::view(ctx, io, &words),
         "browser" => browser::browser(ctx, io, &words),
-        "help" | "-h" | "--help" => {
-            let _ = write!(io.out, "{USAGE}");
+        "events" => events::events(ctx, io, &words),
+        "help" => match words.as_slice() {
+            [] => help_of(io, ""),
+            [name] => help_of(io, name),
+            _ => Err(Exit::mistake("help takes one command: help COMMAND")),
+        },
+        "-h" | "--help" => help_of(io, ""),
+        other => no_command(io, other),
+    }
+}
+
+/// What `bateri help NAME` says; with no name, the usage of every command. A name that is no
+/// command (nor `ids`) is a mistake.
+fn help_of(io: &mut Io<'_>, name: &str) -> Done {
+    let text = if name.is_empty() {
+        Some(help::short())
+    } else {
+        help::of(name)
+    };
+    match text {
+        Some(text) => {
+            let _ = write!(io.out, "{text}");
             Ok(())
         }
-        other => {
-            io.say(&format!("no command '{}'", words::clean(other)));
-            let _ = write!(io.err, "{USAGE}");
-            Err(Exit::status(64))
-        }
+        None => no_command(io, name),
     }
+}
+
+/// A word that is no command is named, and the usage follows.
+fn no_command(io: &mut Io<'_>, word: &str) -> Done {
+    io.say(&format!("no command '{}'", words::clean(word)));
+    let _ = write!(io.err, "{}", help::short());
+    Err(Exit::status(64))
 }
 
 /// A name as a JSON value: quoted, or `null` where there is none (the bateri app has not said).

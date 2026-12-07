@@ -122,6 +122,80 @@ pub fn converse_patiently(
     (status, said)
 }
 
+/// One conversation that does not end with its answer: what the app says is handed to `hear`, in
+/// the pieces it comes in, as it comes, for as long as the conversation lasts. It lasts until the
+/// app ends it (0), no app takes it (69) or a signal ends it (128 and its number), as in
+/// [`converse`]. A `hear` that answers `false` wants no more and the conversation is let go of; it
+/// ends with the status a pipeline gives a writer whose reader is gone when the app next says
+/// anything, so it is as quiet as the app is (`tail -f | head -1` does the same).
+pub fn converse_streaming(
+    message: &[u8],
+    patience: Patience,
+    hear: &mut dyn FnMut(&[u8]) -> bool,
+) -> u8 {
+    let signals_pipe = sys::signal_pipe(&[libc::SIGINT, libc::SIGTERM, libc::SIGHUP]).ok();
+    let status = stream_with(
+        message,
+        patience,
+        signals_pipe.as_ref().map(AsFd::as_fd),
+        hear,
+    );
+    sys::release_signals(&[libc::SIGINT, libc::SIGTERM, libc::SIGHUP]);
+    status
+}
+
+fn stream_with(
+    message: &[u8],
+    patience: Patience,
+    signals: Option<BorrowedFd<'_>>,
+    hear: &mut dyn FnMut(&[u8]) -> bool,
+) -> u8 {
+    let Ok(dir) = sockdir::socket_dir() else {
+        return EXIT_TROUBLE;
+    };
+    let (Ok((input, to_app)), Ok((said, output)), Ok((errors_read, errors))) =
+        (sys::pipe(), sys::pipe(), sys::pipe())
+    else {
+        return EXIT_TROUBLE;
+    };
+    let local = Local {
+        input,
+        output,
+        errors,
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ = std::fs::File::from(to_app).write_all(message);
+        });
+        scope.spawn(move || {
+            let _ = io::copy(&mut std::fs::File::from(errors_read), &mut io::sink());
+        });
+        // The conversation runs on a thread of its own, so that what the app says is handed on
+        // while it lasts.
+        let talking = scope.spawn(move || {
+            let mut unsaid = Vec::new();
+            talk_with(&dir, local, signals, patience, None, &mut unsaid)
+        });
+        let mut said = std::fs::File::from(said);
+        let mut buf = vec![0u8; READ_CHUNK];
+        loop {
+            match io::Read::read(&mut said, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if !hear(buf.get(..n).unwrap_or_default()) {
+                        break;
+                    }
+                }
+                // A signal that is the conversation's to end it: the read is made again.
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        drop(said);
+        talking.join().unwrap_or(EXIT_TROUBLE)
+    })
+}
+
 /// The pid of the bridge that started this process, when this process was started by a bridge on
 /// the server's behalf: its parent, if that parent keeps a mailbox here. None when a person runs
 /// the command, so that it asks whichever app [`converse`] would.

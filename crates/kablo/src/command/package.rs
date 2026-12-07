@@ -15,15 +15,6 @@ use super::words::clean;
 use super::{Asked, Ctx, Done, Exit, Io};
 use crate::{app, bridge, sys};
 
-const USAGE: &str = "usage: bateri package list
-       bateri package install SOURCE [--trust KEY]
-       bateri package update [NAME [--trust KEY]]
-       bateri package watch
-       bateri package remove NAME
-       bateri package auto [on|off]
-       bateri package not-here [NAME]...
-";
-
 /// `bateri package VERB ARGS...`.
 pub fn package(ctx: &Ctx, io: &mut Io<'_>, words: &[String]) -> Done {
     let store = Store::in_home(&ctx.home());
@@ -119,7 +110,7 @@ fn bring(ctx: &Ctx, store: &Store, io: &mut Io<'_>, verb: &str, args: &[String])
 
 fn run(store: &Store, io: &mut Io<'_>, words: &[String]) -> Done {
     let Some((verb, rest)) = words.split_first() else {
-        let _ = write!(io.err, "{USAGE}");
+        let _ = write!(io.err, "{}", super::help::usage("package"));
         return Err(Exit::status(64));
     };
     match verb.as_str() {
@@ -129,7 +120,7 @@ fn run(store: &Store, io: &mut Io<'_>, words: &[String]) -> Done {
         "not-here" => not_here(store, io, rest),
         other => {
             io.say(&format!("package has no '{}'", clean(other)));
-            let _ = write!(io.err, "{USAGE}");
+            let _ = write!(io.err, "{}", super::help::usage("package"));
             Err(Exit::status(64))
         }
     }

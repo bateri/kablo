@@ -562,6 +562,15 @@ impl Records {
         any
     }
 
+    /// What the terminal knows of the records is not known any more (a screen that did not read
+    /// the stream between): every record goes, and the progress sequence is not read again, since
+    /// the program that said it speaks the other one still. `true` if anything went.
+    pub fn forget(&mut self) -> bool {
+        let any = !self.records.is_empty();
+        self.records.clear();
+        any
+    }
+
     /// `state=clear`: the record and its children (`build` takes `build/test`), or all
     /// of them for the empty id.
     fn clear(&mut self, id: &str) -> bool {

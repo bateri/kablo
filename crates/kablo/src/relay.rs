@@ -569,8 +569,9 @@ struct Relay {
     stamps: Stamps,
     /// The screen's version ([`Core::version`]) the stamps are up to date with.
     stamped: u64,
-    /// Since when the looks have found the screen behind the reads, while they have.
-    behind_since: Option<Instant>,
+    /// While the looks find the screen behind the reads: since when it has not moved, and how
+    /// far it had parsed then.
+    behind: Option<(Instant, u64)>,
     /// What [`Relay::activity_now`] said last, and the version of the screen it was said for:
     /// a look that finds the version where it was does not take the screen's lock.
     activity_said: Option<(u64, kablo_proto::v1::Activity)>,
@@ -727,7 +728,7 @@ impl Relay {
             told: None,
             stamps: Stamps::default(),
             stamped: 0,
-            behind_since: None,
+            behind: None,
             activity_said: None,
             front_started: None,
             watch: procinfo::Watch::default(),
@@ -927,11 +928,21 @@ impl Relay {
                 self.exit = Some(exit);
                 if self.reading {
                     self.drain_to_the_end();
+                } else {
+                    self.catch_up();
                 }
                 // Nothing runs in the terminal any more: what the clients were
                 // told (a password being asked, an ssh session) is over, and
-                // no look at it follows.
-                let now = self.terminal_now();
+                // no look at it follows. What the program said last is told,
+                // since it was said too late for any look; a program that has said
+                // nothing since the last look ends with nothing in its state.
+                let mut now = self.terminal_now();
+                if self.listening() > 0 {
+                    let said = self.activity_now();
+                    if self.told.as_ref().and_then(|told| told.activity.as_ref()) != Some(&said) {
+                        now.activity = Some(said);
+                    }
+                }
                 self.tell_the_others(&now, usize::MAX);
             }
             ToRelay::UpgradeFailed(why) => self.upgrade_failed(&why),
@@ -1325,14 +1336,20 @@ impl Relay {
     /// bytes waits for whoever looks at the screen next), so what it has not read yet is not
     /// in the state just told, and with no more output there would be no later look. The
     /// thread is woken and the look made again in a moment, for as long as it takes it to
-    /// catch up (and no longer than [`BEHIND_LOOKS`]: a screen that does not move is not
-    /// waited for for ever).
+    /// catch up. A screen that does not move is not waited for for ever: [`BEHIND_LOOKS`] after
+    /// it was last found to have moved, which output that goes on for longer than that does
+    /// not use up.
     fn look_again_if_the_screen_is_behind(&mut self, now: Instant) {
-        if self.attached() == 0 || self.journal.total() <= self.core.parsed() {
-            self.behind_since = None;
+        let parsed = self.core.parsed();
+        if self.attached() == 0 || self.journal.total() <= parsed {
+            self.behind = None;
             return;
         }
-        let since = *self.behind_since.get_or_insert(now);
+        let (mut since, seen) = *self.behind.get_or_insert((now, parsed));
+        if parsed > seen {
+            since = now;
+        }
+        self.behind = Some((since, parsed.max(seen)));
         if now.saturating_duration_since(since) < BEHIND_LOOKS {
             self.core.wake_worker();
             self.settle.arm_in(now, LOOK_INTERVAL);
@@ -2359,6 +2376,11 @@ impl Relay {
         let got = journal.copy_out(from, &mut since).unwrap_or(0);
         since.truncate(got);
         state.screen.take_marks(&left, &since);
+        // What was reported in the part of the stream the ring has let go of is not in the
+        // marks nor in what is left of it: the records are not known to be what they were.
+        if from > reach {
+            state.screen.status_unknown();
+        }
         state.observe();
     }
 
@@ -2758,7 +2780,7 @@ mod tests {
             told: None,
             stamps: Stamps::default(),
             stamped: 0,
-            behind_since: None,
+            behind: None,
             activity_said: None,
             front_started: None,
             watch: procinfo::Watch::default(),
@@ -3069,23 +3091,82 @@ mod tests {
         let start = Instant::now();
         relay.output_read = true;
         relay.look_at_the_terminal_at(start);
-        assert_eq!(relay.behind_since, Some(start));
+        assert_eq!(relay.behind, Some((start, 0)));
         assert_eq!(relay.settle.timeout(start), Some(LOOK_INTERVAL));
         // The screen has caught up: the look that follows is the last.
         relay.core.parsed_to(relay.journal.total());
         let later = start + LOOK_INTERVAL;
         relay.look_at_the_terminal_at(later);
-        assert_eq!(relay.behind_since, None);
+        assert_eq!(relay.behind, None);
         assert_eq!(relay.settle.timeout(later), None);
         // A screen that does not move is not waited for for ever.
         relay.core.parsed_to(0);
         relay.settle.arm(later);
         relay.look_at_the_terminal_at(later + STATE_SETTLE);
-        assert!(relay.behind_since.is_some());
+        assert!(relay.behind.is_some());
         let end = later + STATE_SETTLE + BEHIND_LOOKS;
         relay.settle.arm(end - STATE_SETTLE);
         relay.look_at_the_terminal_at(end);
         assert_eq!(relay.settle.timeout(end), None);
+        // One that moves is waited for however long the output goes on: the time is of the
+        // last move, not of the first look.
+        relay.journal.append(&[b'x'; 1000]);
+        relay.core.parsed_to(0);
+        relay.behind = None;
+        let mut at = end;
+        for parsed in [100, 200, 300] {
+            at += BEHIND_LOOKS;
+            relay.core.parsed_to(parsed);
+            relay.settle.arm(at);
+            relay.look_at_the_terminal_at(at + STATE_SETTLE);
+            assert_eq!(
+                relay.settle.timeout(at + STATE_SETTLE),
+                Some(LOOK_INTERVAL),
+                "{parsed}"
+            );
+        }
+        at += BEHIND_LOOKS;
+        relay.settle.arm(at);
+        relay.look_at_the_terminal_at(at + STATE_SETTLE);
+        assert_eq!(
+            relay.settle.timeout(at + STATE_SETTLE),
+            None,
+            "and not when it stands"
+        );
+    }
+
+    #[test]
+    fn marks_that_stop_short_of_what_the_ring_holds_leave_the_records_not_known() {
+        let (mut relay, _slave) = relay_over(Journal::create(MIN_CAPACITY).unwrap());
+        let dir = relay.directory().unwrap();
+        // The relay before this one had a record in its screen.
+        let mut before = Screen::new(80, 24, 10);
+        before.feed(b"\x1b]7501;id=a:state=working\x07");
+        let left = before.marks_left();
+        // The stream is further along than the ring holds: its floor is above what they reach.
+        let piece = vec![b'x'; usize::try_from(relay.journal.capacity() / 2).unwrap()];
+        for _ in 0..3 {
+            relay.journal.append(&piece);
+        }
+        let floor = relay.journal.total() - relay.journal.capacity();
+        assert!(floor > 5);
+        relay.core.lock().at = relay.journal.total();
+        sockdir::write_marks(&dir, &relay.id, 5, &left).unwrap();
+        relay.take_marks();
+        {
+            let state = relay.core.lock();
+            assert!(
+                !state.screen.status().known(),
+                "what came after them was let go of"
+            );
+            assert!(state.screen.status().records().is_empty());
+        }
+        // Marks that reach where the ring begins have all the stream after them.
+        sockdir::write_marks(&dir, &relay.id, floor, &left).unwrap();
+        relay.take_marks();
+        let state = relay.core.lock();
+        assert!(state.screen.status().known());
+        assert_eq!(state.screen.status().records().len(), 1);
     }
 
     #[test]

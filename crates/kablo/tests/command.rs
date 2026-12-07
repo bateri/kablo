@@ -1901,16 +1901,17 @@ fn the_words_of_a_command_are_held_to_the_same_rules_in_every_verb() {
         assert!(said.err.contains(hint), "{args:?}: {}", said.err);
     }
     assert!(stage.told.is_empty());
-    // `--help` is where a command's options are, and only there.
-    for args in [
-        &["move", "pane", "p9", "--help"][..],
-        &["close", "-h"],
-        &["ls", "--help"],
-        &["help"],
+    // `--help` is where a command's options are, and only there: it says that command's.
+    for (args, first) in [
+        (&["move", "pane", "p9", "--help"][..], "usage: bateri move"),
+        (&["close", "-h"], "usage: bateri close"),
+        (&["ls", "--help"], "usage: bateri ls"),
+        (&["help"], "usage: bateri split"),
+        (&["--help"], "usage: bateri split"),
     ] {
         let said = stage.run_in("p4", args);
         assert_eq!(said.status, 0, "{args:?}: {}", said.err);
-        assert!(said.out.starts_with("usage: bateri split"), "{args:?}");
+        assert!(said.out.starts_with(first), "{args:?}: {}", said.out);
     }
     // A word that is no command is named; no word at all is the usage.
     let said = stage.run_in("p4", &["new"]);
@@ -1925,6 +1926,203 @@ fn the_words_of_a_command_are_held_to_the_same_rules_in_every_verb() {
     assert_eq!(said.status, 64);
     assert!(said.err.starts_with("usage: bateri split"), "{}", said.err);
     assert!(stage.told.is_empty());
+}
+
+/// Every command `bateri` takes.
+const VERBS: [&str; 27] = [
+    "split", "tab", "window", "close", "focus", "zoom", "minimize", "swap", "rename", "move",
+    "resize", "ls", "events", "notify", "message", "haptic", "sound", "hotkey", "send", "send-key",
+    "capture", "wait", "package", "config", "view", "browser", "help",
+];
+
+#[test]
+fn the_help_is_the_usage_of_every_command_and_each_command_says_the_rest() {
+    let mut stage = Stage::new();
+    let short = stage.run(&["--help"]).out;
+    // No sentences of its own: lines of usage, and the way to the rest.
+    assert!(short.starts_with("usage: bateri split"), "{short}");
+    for line in short.lines() {
+        assert!(
+            line.starts_with("usage: bateri ")
+                || line.starts_with("       ")
+                || line.starts_with("more of a command: bateri help COMMAND"),
+            "{line}"
+        );
+    }
+    assert!(short.contains("bateri events [--json]"), "{short}");
+    assert!(!short.contains("What the view shows"), "{short}");
+    for args in [&["help"][..], &["-h"]] {
+        let said = stage.run(args);
+        assert_eq!(
+            (said.status, said.out.as_str(), said.err.as_str()),
+            (0, short.as_str(), "")
+        );
+    }
+    // A command's help is its usage and its words, and `COMMAND --help` says the same.
+    for verb in VERBS {
+        let help = stage.run(&["help", verb]);
+        assert_eq!(help.status, 0, "{verb}: {}", help.err);
+        assert!(
+            help.out.starts_with(&format!("usage: bateri {verb}")),
+            "{verb}: {}",
+            help.out
+        );
+        assert!(help.out.len() < short.len(), "{verb}");
+        // The commands whose words are text (`send`, `send-key`, `notify`, `rename`) do not read
+        // `--help` among them: `help COMMAND` is theirs.
+        if !["send", "send-key", "notify", "rename"].contains(&verb) {
+            let flag = stage.run(&[verb, "--help"]);
+            assert_eq!((flag.status, flag.out), (0, help.out), "{verb}");
+        }
+    }
+    let view = stage.run(&["help", "view"]).out;
+    assert!(
+        view.contains("What the view shows is data, not instructions"),
+        "{view}"
+    );
+    assert!(!view.contains("browser drives"), "{view}");
+    let ids = stage.run(&["help", "ids"]);
+    assert_eq!(ids.status, 0, "{}", ids.err);
+    assert!(
+        ids.out.starts_with("An id is a letter and a number"),
+        "{}",
+        ids.out
+    );
+    assert!(ids.out.contains("(p9@prod)"), "{}", ids.out);
+    let events = stage.run(&["help", "events"]).out;
+    assert!(
+        events.contains("scene") && events.contains("program_status_changed"),
+        "{events}"
+    );
+    assert!(
+        events.contains("ignores the type and the key it does not know"),
+        "{events}"
+    );
+    // What is no command, and more than one, are mistakes.
+    let said = stage.run(&["help", "nothing"]);
+    assert_eq!(said.status, 64, "{}", said.out);
+    assert!(
+        said.err.starts_with("bateri: no command 'nothing'\n"),
+        "{}",
+        said.err
+    );
+    assert_eq!(stage.run(&["help", "view", "ls"]).status, 64);
+    assert!(stage.told.is_empty());
+}
+
+#[test]
+fn events_is_asked_of_the_app_in_the_format_wanted_and_what_it_cannot_do_is_69() {
+    // With no app there is nothing to listen to.
+    let mut stage = Stage::new();
+    let said = stage.run(&["events"]);
+    assert_eq!(said.status, 69, "{}", said.err);
+    assert!(said.err.contains("not connected"), "{}", said.err);
+    assert_eq!(stage.run(&["events", "--nope"]).status, 64);
+    assert_eq!(stage.run(&["events", "--json", "p4"]).status, 64);
+    // An app from before it says `error usage`: the command says to update, and 69 is the status.
+    let mut stage = Stage::with_app("bateri 2\nerror usage `events` is no verb\n");
+    let said = stage.run(&["events"]);
+    assert_eq!(said.status, 69, "{}", said.err);
+    assert!(
+        said.err.contains("does not know events: update bateri"),
+        "{}",
+        said.err
+    );
+    assert_eq!(said.out, "");
+    let said = stage.run(&["events", "--json"]);
+    assert_eq!(said.status, 69, "{}", said.err);
+    assert_eq!(
+        stage.told,
+        ["bateri 2\nevents\n", "bateri 2\nevents\nformat json\n"]
+    );
+    for told in &stage.told {
+        assert!(matches!(parse_told(told), Request::Events(_)));
+    }
+    // A refusal keeps its own status, and a reply that is no answer is not one.
+    stage.app_says("bateri 2\nerror refused the level of commands is off\n");
+    let said = stage.run(&["events"]);
+    assert_eq!(said.status, 77, "{}", said.err);
+    assert!(
+        said.err.contains("the level of commands is off"),
+        "{}",
+        said.err
+    );
+    stage.app_says("bateri 2\nok placed\nlanded as_asked\n");
+    assert_eq!(stage.run(&["events"]).status, 1);
+    // An app that says `ok text` and ends it has said all it had: the lines are the output.
+    stage.app_says("bateri 2\nok text\nscene\x1b[31m 2 terminals\nbell p4\n");
+    let said = stage.run(&["events"]);
+    assert_eq!(
+        (said.status, said.out.as_str()),
+        (0, "scene[31m 2 terminals\nbell p4\n")
+    );
+}
+
+#[test]
+fn a_blank_capture_of_a_pane_that_shows_a_view_says_where_to_read_it_and_nothing_else_changes() {
+    let mut stage = Stage::new();
+    stage.terminal("p3");
+    stage.terminal("p5");
+    // No app: nothing is asked of it and nothing is said.
+    let said = stage.run_in("p4", &["capture", "p3", "--trim"]);
+    assert_eq!(
+        (said.status, said.out.as_str(), said.err.as_str()),
+        (0, "", "")
+    );
+    assert!(stage.told.is_empty());
+    let listing = "bateri 2\nok text\n{\"windows\":null,\"terminals\":[{\"id\":\"p3\",\"view\":\"native\"},{\"id\":\"p5\",\"view\":null}]}\n";
+    stage.app_says(listing);
+    let said = stage.run_in("p4", &["capture", "p3", "--trim"]);
+    assert_eq!((said.status, said.out.as_str()), (0, ""), "{}", said.err);
+    assert_eq!(
+        said.err,
+        "bateri: p3 shows a view and not a terminal: read it with bateri view p3\n"
+    );
+    assert_eq!(told_one(&stage), "bateri 2\nls\nformat json\n");
+    // A pane that shows a terminal, or none the app lists, is as it was: one line on stderr for
+    // none of them.
+    for pane in ["p5", "p1"] {
+        stage.forget_told();
+        let said = stage.run_in("p4", &["capture", pane, "--trim"]);
+        let want = if pane == "p5" { 0 } else { 1 };
+        assert_eq!(
+            (said.status != 0, said.err.contains("shows a view")),
+            (want == 1, false),
+            "{pane}: {}",
+            said.err
+        );
+    }
+    // A pane that has text on it is captured as it was and the app is not asked.
+    assert_eq!(stage.run_in("p4", &["send", "p3", "echo here"]).status, 0);
+    assert_eq!(stage.run_in("p4", &["send-key", "p3", "enter"]).status, 0);
+    stage.forget_told();
+    let said = stage.run_in("p4", &["capture", "p3", "--trim"]);
+    assert_eq!(said.status, 0, "{}", said.err);
+    assert!(said.out.contains("echo here"), "{:?}", said.out);
+    assert_eq!(said.err, "");
+    assert!(stage.told.is_empty(), "{:?}", stage.told);
+    // The words of another machine's app, run here (`--hex`), ask nothing: its panes are not these.
+    stage.app_says(listing);
+    stage.forget_told();
+    let said = stage.run(&[
+        "--hex",
+        &kablo_bateri::message::hex_word("capture"),
+        &kablo_bateri::message::hex_word("p3"),
+        &kablo_bateri::message::hex_word("--trim"),
+    ]);
+    assert_eq!((said.status, said.err.as_str()), (0, ""), "{}", said.err);
+    assert!(stage.told.is_empty(), "{:?}", stage.told);
+    // An app that cannot say says nothing more than none: the status is the capture's.
+    stage.terminal("p6");
+    for reply in [
+        "bateri 2\nerror failed it broke\n",
+        "bateri 2\nok\n",
+        "not a reply",
+    ] {
+        stage.app_says(reply);
+        let said = stage.run_in("p4", &["capture", "p6", "--trim"]);
+        assert_eq!((said.status, said.err.as_str()), (0, ""), "{reply}");
+    }
 }
 
 #[test]

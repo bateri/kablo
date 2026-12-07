@@ -1381,7 +1381,7 @@ pub const MAX_ACTIVITY_RECORDS: usize = 64 * 1024;
 pub struct StatusRecord {
     /// What the program called the record: empty for the one of the program itself.
     pub id: String,
-    /// `working`, `blocked`, `done`, `failed`, `idle`, or one a newer relay knows.
+    /// `working`, `blocked`, `done`, `error`, `idle`, or one a newer relay knows.
     pub state: String,
     /// What kind of work the record is for, when the program said.
     pub kind: Option<String>,
@@ -1655,10 +1655,11 @@ impl Activity {
                     for entry in tlv::entries(value) {
                         let (key, value) = entry?;
                         if key == activity_key::RECORD {
-                            if records.len() == MAX_ACTIVITY_COUNT {
-                                return Err(Error::Malformed("activity records"));
+                            // The ones past the most a reader takes are skipped, as a
+                            // key it does not know is, and the rest is read.
+                            if records.len() < MAX_ACTIVITY_COUNT {
+                                records.push(StatusRecord::from_block(value)?);
                             }
-                            records.push(StatusRecord::from_block(value)?);
                         }
                     }
                     activity.records = Some(records);

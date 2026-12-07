@@ -421,7 +421,11 @@ them. It is spoken over its standard input and output ([docs/PROTOCOL.md](docs/P
   goes (a program they start keeps the terminal's questions for that pane for a
   second and a half, so it is the pane that answers it), and `send`, `send-key`, `capture`, `wait`, `ls`, `notify`, `message`, `haptic`, `sound`, `focus`, `zoom`,
   `swap`, `rename`, `close`, `move` and `resize` drive the others (`kablo bateri
-  --help`). `hotkey` and `config` are about the app of this computer and not about a pane: they
+  --help` lists how each is used, `kablo bateri help COMMAND` says what it does).
+  `events` is the one that does not end with its answer: the app tells what happens to its
+  terminals and windows, a line at a time (`--json`: an object a line), over the same mailbox
+  and for as long as the command runs, and an app that does not know it says `error usage`,
+  which the command turns into "update bateri" and 69. `hotkey` and `config` are about the app of this computer and not about a pane: they
   need no terminal, so a launcher or a shortcut runs them too (`hotkey` shows, hides or pins the
   hotkey window), and a terminal on a server is refused. What needs the app's windows is one text message of the `kablo-bateri`
   crate, which the app reads with the same code, over the mailbox above; the
