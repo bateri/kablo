@@ -26,20 +26,18 @@ section is not released.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-14
+
 ### Added
 
-- **`bateri events`** prints what changes in bateri as it happens, one line each (`--json` for programs):
-  windows, tabs, panes, and what the program in a terminal reports.
-- **A terminal keeps what its program reports.** When a program such as Claude Code says it is working, waiting for
-  you or done, the terminal remembers it even when no window shows it, and `kablo list --json` includes it.
+- **`bateri events`** prints what changes in bateri as it happens, one line each: windows, tabs, panes and what the program in a terminal reports. `--json` gives the same to programs.
+- **A terminal remembers what its program reports.** When a program such as Claude Code says it is working, waiting for you or done, the terminal keeps it even when no window shows it.
 - **`bateri capture` points to `bateri view`** when the pane shows a page instead of a terminal.
 
 ### Changed
 
 - **`bateri --help` is short.** It lists the commands; `bateri help COMMAND` explains one.
-- Release binaries are built on GitHub's machines, each Linux one natively on
-  its own architecture, and the Linux ones carry GitHub's attestation of where
-  they were built: `gh attestation verify kablo-$v-$t -R bateri/kablo`.
+- **Release files are built on GitHub's machines**, and you can check where a Linux one was built with `gh attestation verify`.
 
 ## [0.12.1] - 2026-11-30
 
