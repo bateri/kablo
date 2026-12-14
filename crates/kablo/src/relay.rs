@@ -38,11 +38,15 @@
 //! its answers back says so in its view, and is sent a picture rather than
 //! bytes that hold a question already answered (`last_reply`); any other
 //! client is told how far the questions were answered (`answered`) and keeps
-//! its own answers back. A relay that starts (a replacement, or a restart after
-//! a crash) has no screen to carry over and builds it again from what the
-//! journal holds; what the journal may no longer hold is the shell's marks, and
-//! a relay that is replaced leaves those to the next in a file. After a crash
-//! they are lost, and the shell tells them again at its next prompt.
+//! its own answers back. A relay that is replaced leaves its screen and the
+//! shell's marks to the next, each in a file: the journal may no longer hold
+//! what made them (a program that moved to the alternate screen, set a mode,
+//! named the window or started long ago and has printed more than the ring
+//! holds since). The next relay begins from that screen and reads the journal
+//! from where it stood. A relay that starts after a crash has neither and
+//! builds its screen from what the journal holds: the marks come back at the
+//! shell's next prompt, and what the journal no longer says of the screen is
+//! lost.
 //!
 //! **The terminal's state is told, not polled.** What only the server can see
 //! of the terminal (the program in the foreground, whether a password is being
@@ -80,8 +84,8 @@
 //! (forwarded to the warden, which owns the shell) or when the shell exits.
 //!
 //! The relay can be replaced while the shell lives: it keeps no state that a
-//! successor cannot rebuild from the journal's header, the descriptors and the
-//! marks it left ([`sockdir::marks_path`]).
+//! successor cannot rebuild from the journal's header, the descriptors and what
+//! it left ([`sockdir::screen_path`], [`sockdir::marks_path`]).
 //! A client's `upgrade` is passed to the warden, which starts the other binary
 //! as a second relay; when that one is set up this one is told to quit
 //! (`Quit`): it stops reading the terminal, drops its clients by leaving, and
@@ -852,12 +856,12 @@ impl Relay {
                     self.forget_label();
                     self.forget_marks();
                 } else {
-                    self.leave_marks();
+                    self.leave_screen();
                 }
-                // The screen goes with this process and a successor builds its own from
-                // the journal, every byte of which that a client was shown is at or below
-                // `answered` already: parsing what is left would only delay the release. The
-                // marks say how far they reach, and the successor reads the rest.
+                // The screen is left as far as it has read, and every byte of the journal
+                // that a client was shown is at or below `answered` already: parsing what is
+                // left would only delay the release. What is left says how far it reaches,
+                // and the successor reads the rest.
                 let offset = self.journal.total();
                 self.send_warden(&ToWarden::Released { offset });
                 return 0;
@@ -911,6 +915,7 @@ impl Relay {
     fn on_warden(&mut self, message: ToRelay) {
         match message {
             ToRelay::Go => {
+                self.take_screen();
                 self.feed_screen(Feed::Held);
                 self.take_marks();
                 self.baseline_stamps();
@@ -2337,21 +2342,62 @@ impl Relay {
         }
     }
 
-    /// Leaves the shell's marks to the relay that takes over, as far as the screen has read:
-    /// the ring may no longer hold them.
-    fn leave_marks(&self) {
+    /// Leaves the screen and the shell's marks to the relay that takes over, as far as the
+    /// screen has read: the ring may no longer hold what made them (a program that moved to
+    /// the alternate screen, set a mode or started long ago and has printed a lot since). The
+    /// marks go apart from the screen, without the line the person is typing; a screen too
+    /// large to leave is built again from the journal, as one was before screens were left.
+    fn leave_screen(&self) {
         let Some(dir) = self.directory() else {
             return;
         };
-        let state = self.core.lock();
-        let left = state.screen.marks_left();
-        let _ = sockdir::write_marks(&dir, &self.id, state.at, &left);
+        let leaving = self.core.lock().leave();
+        let _ = sockdir::write_marks(&dir, &self.id, leaving.at, &leaving.marks);
+        let _ = sockdir::write_screen(
+            &dir,
+            &self.id,
+            &sockdir::LeftScreen {
+                offset: leaving.at,
+                columns: leaving.screen.columns,
+                rows: leaving.screen.rows,
+                forgetting: leaving.screen.forgetting,
+                last_reply: leaving.last_reply,
+                bytes: leaving.screen.bytes,
+            },
+        );
     }
 
     /// Takes what a relay left for a session that is over: nobody comes for it.
     fn forget_marks(&self) {
         if let Some(dir) = self.directory() {
             let _ = sockdir::take_marks(&dir, &self.id);
+            sockdir::remove_screen(&dir, &self.id);
+        }
+    }
+
+    /// The screen the relay before this one left: this relay's screen begins from it, and is
+    /// then given the journal from where that one stood. Without it (a relay that crashed, or
+    /// one from before screens were left), or when the ring no longer holds the stream from
+    /// there, the screen is the one the ring's bytes build.
+    fn take_screen(&mut self) {
+        let Some(left) = self
+            .directory()
+            .and_then(|dir| sockdir::take_screen(&dir, &self.id))
+        else {
+            return;
+        };
+        let (offset, last_reply) = (left.offset, left.last_reply);
+        let left = kablo_screen::Left {
+            columns: left.columns,
+            rows: left.rows,
+            forgetting: left.forgetting,
+            bytes: left.bytes,
+        };
+        let core = Arc::clone(&self.core);
+        let journal = Arc::clone(&self.journal);
+        let mut state = core.lock();
+        if state.come_after(&left, offset, last_reply, &journal) {
+            core.parsed_to(state.at);
         }
     }
 
@@ -2852,9 +2898,12 @@ mod tests {
         assert!(!label.exists());
         // What it may have left in a swap that did not end goes with the session.
         let marks = sockdir::marks_path(&dir, &id);
+        let screen = sockdir::screen_path(&dir, &id);
         sockdir::write_marks(&dir, &id, 0, b"").unwrap();
+        std::fs::write(&screen, "what a relay left").unwrap();
         relay.forget_marks();
         assert!(!marks.exists());
+        assert!(!screen.exists());
     }
 
     #[test]
@@ -3133,6 +3182,62 @@ mod tests {
             None,
             "and not when it stands"
         );
+    }
+
+    /// Whether an image leaves its terminal on the alternate screen: its last move is onto it.
+    fn on_the_alternate_screen(image: &[u8]) -> bool {
+        let last = |needle: &[u8]| image.windows(needle.len()).rposition(|w| w == needle);
+        match (last(b"\x1b[?1049h"), last(b"\x1b[?1049l")) {
+            (Some(onto), Some(off)) => onto > off,
+            (Some(_), None) => true,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn a_relay_begins_from_the_screen_the_one_before_left_when_the_ring_holds_the_stream_since() {
+        let (mut relay, _slave) = relay_over(Journal::create(MIN_CAPACITY).unwrap());
+        relay.id = SessionId::new("left").unwrap();
+        let dir = relay.directory().unwrap();
+        // The relay before this one saw the program name the window and move to the alternate
+        // screen; the program has printed more than the ring holds since.
+        let mut before = Screen::new(80, 24, 10);
+        before.feed(b"\x1b]2;the editor\x07\x1b[?1049hon the other screen");
+        let left = before.leave();
+        let piece = vec![b'x'; usize::try_from(relay.journal.capacity() / 2).unwrap()];
+        for _ in 0..3 {
+            relay.journal.append(&piece);
+        }
+        let from = relay.journal.ring_from();
+        assert!(from > 1);
+        let left_at = |offset| sockdir::LeftScreen {
+            offset,
+            columns: left.columns,
+            rows: left.rows,
+            forgetting: left.forgetting,
+            last_reply: from + 9,
+            bytes: left.bytes.clone(),
+        };
+        // A screen that stood before what the ring holds cannot be brought up to now, and one
+        // from past the end is not of this stream: the relay's own stays, and the file goes.
+        for offset in [from - 1, relay.journal.total() + 1] {
+            sockdir::write_screen(&dir, &relay.id, &left_at(offset)).unwrap();
+            relay.take_screen();
+            let state = relay.core.lock();
+            assert_eq!((state.at, state.screen.title()), (0, None), "{offset}");
+            assert!(!sockdir::screen_path(&dir, &relay.id).exists());
+        }
+        // One that stood where the ring begins has all the stream after it.
+        sockdir::write_screen(&dir, &relay.id, &left_at(from)).unwrap();
+        relay.take_screen();
+        assert_eq!(relay.core.parsed(), from);
+        // The last answered question is where that relay found it, and not past where it stood.
+        assert_eq!(relay.core.lock().last_reply, from);
+        relay.feed_screen(Feed::Held);
+        let mut state = relay.core.lock();
+        assert_eq!(state.at, relay.journal.total());
+        assert_eq!(state.screen.title().as_deref(), Some("the editor"));
+        assert!(on_the_alternate_screen(&state.screen.image()));
     }
 
     #[test]

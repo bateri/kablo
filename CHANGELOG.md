@@ -26,6 +26,10 @@ section is not released.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A full-screen program keeps its screen when kablo is updated under it.** A relay that was replaced built its screen again from the last 8 MiB of output, so a program that had moved to the alternate screen, set its modes or named the window before that came back on the main screen without them. The relay now leaves its screen to the next one in `<id>.screen` in the socket directory, where only you can read it, and the next relay takes the file away; the line being typed is not in it. This starts with the relay that is replaced: one from before this version leaves none.
+
 ## [0.13.0] - 2026-12-14
 
 ### Added

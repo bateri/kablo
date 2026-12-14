@@ -2115,3 +2115,121 @@ fn a_titles_limit_is_the_protocols() {
             .is_empty()
     );
 }
+
+/// A program on the alternate screen that named the window, set modes and scrolled rows off
+/// the primary screen before it, and the shell's marks around it.
+const LONG_RUNNING: &[u8] = b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\n\
+\x1b]133;A;bt_block=1\x07$ \x1b]133;B\x07edit\r\n\x1b]7;file:///work\x07\x1b]133;C\x07\
+\x1b]2;the editor\x07\x1b[?1049h\x1b[2J\x1b[H\x1b[?1h\x1b[?2004h\x1b[?1006h\x1b[?1002h\x1b[>1u\
+\x1b[2;4r\x1b[3;5H\x1b[1;32mgreen\x1b[0m";
+
+/// What a status says, without the count of how many times it changed: a screen built anew
+/// counts from its own start.
+fn said(status: &Status) -> (bool, u64, u64, bool, u64, Option<i32>) {
+    (
+        status.known(),
+        status.bells(),
+        status.notices(),
+        status.running(),
+        status.ended(),
+        status.exit(),
+    )
+}
+
+/// The screen that takes the place of `before`, which stood where `stream` ends, the way a relay
+/// that takes over makes it: from what `before` left, with the marks the stream before it tells
+/// and then the ones `before` left.
+fn taking_over(stream: &[u8]) -> Screen {
+    let before = fed(20, 5, stream);
+    let marks = before.marks_left();
+    let mut after = Screen::after(&before.leave(), HISTORY);
+    let mut read = MarksRead::default();
+    read.feed(stream);
+    after.marks_before(read);
+    after.take_marks(&marks, b"");
+    after
+}
+
+#[test]
+fn a_screen_that_comes_after_one_that_left_is_the_screen_it_left() {
+    let mut after = taking_over(LONG_RUNNING);
+    let mut whole = fed(20, 5, LONG_RUNNING);
+    assert!(after.term.mode().contains(TermMode::ALT_SCREEN));
+    assert_eq!(after.title().as_deref(), Some("the editor"));
+    assert_eq!(said(after.status()), said(whole.status()));
+    assert_same_bytes(&after.image(), &whole.image());
+}
+
+#[test]
+fn the_stream_goes_on_after_what_a_screen_left_as_if_nothing_had_come_between() {
+    let more = b"\x1b[?1049l\x1b]133;D;0;bt_block=1\x07back\r\n\x1b]2;the shell\x07";
+    let mut after = taking_over(LONG_RUNNING);
+    after.feed(more);
+    let mut whole = fed(20, 5, LONG_RUNNING);
+    whole.feed(more);
+    assert_same_bytes(&after.image(), &whole.image());
+    assert_eq!(said(after.status()), said(whole.status()));
+}
+
+#[test]
+fn what_a_screen_left_ends_with_the_sequence_the_stream_stopped_in() {
+    let (cut, rest): (&[u8], &[u8]) = (b"plain\r\n\x1b[1;3", b"1mred\x1b[0m\r\n");
+    let mut after = taking_over(cut);
+    after.feed(rest);
+    let mut whole = fed(20, 5, cut);
+    whole.feed(rest);
+    assert_same_bytes(&after.image(), &whole.image());
+}
+
+#[test]
+fn what_a_screen_leaves_has_none_of_the_shells_marks_and_not_the_line_being_typed() {
+    let before = fed(
+        20,
+        5,
+        b"\x1b]133;A;bt_block=1\x07$ \x1b]8133;u;dHlwZWQ=\x07\x1b]7;file:///work\x07",
+    );
+    let left = before.leave();
+    for mark in [&b"\x1b]133;"[..], b"\x1b]8133;", b"\x1b]7;", b"dHlwZWQ="] {
+        assert!(
+            !left.bytes.windows(mark.len()).any(|w| w == mark),
+            "{:?} in {:?}",
+            lossy(mark),
+            lossy(&left.bytes)
+        );
+    }
+    assert_eq!((left.columns, left.rows, left.forgetting), (20, 5, false));
+}
+
+#[test]
+fn a_forget_that_waited_for_the_primary_screen_still_waits_in_the_screen_that_comes_after() {
+    let stream = b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\n\x1b[?1049h";
+    let mut before = fed(20, 5, stream);
+    before.forget_history();
+    let left = before.leave();
+    assert!(left.forgetting);
+    let mut after = Screen::after(&left, HISTORY);
+    after.feed(b"\x1b[?1049l");
+    let mut whole = fed(20, 5, stream);
+    whole.forget_history();
+    whole.feed(b"\x1b[?1049l");
+    assert_eq!(after.text(HISTORY, false), whole.text(HISTORY, false));
+    assert_same_bytes(&after.image(), &whole.image());
+}
+
+#[test]
+fn the_line_being_typed_comes_from_the_stream_before_a_screen_that_came_after_another() {
+    // The line is the newest thing the shell said: the state of its prompt.
+    let typing: &[u8] =
+        b"\x1b]7;file:///work\x07\x1b]133;A;bt_block=1\x07$ \x1b]133;B\x07\x1b]8133;u;dHlwZWQ=\x07";
+    let mut whole = fed(20, 5, typing);
+    let image = whole.image();
+    let told: &[u8] = b"\x1b]8133;u;dHlwZWQ=\x07";
+    assert!(image.windows(told.len()).any(|w| w == told));
+    assert_same_bytes(&taking_over(typing).image(), &image);
+    // A line that was finished since is not the state of the prompt any more, and is not told
+    // as one: only the newest thing the shell said is carried besides what was left.
+    let finished = [typing, b"\x1b]8133;e\x07"].concat();
+    let image = taking_over(&finished).image();
+    assert!(!image.windows(told.len()).any(|w| w == told));
+    assert!(image.windows(9).any(|w| w == b"\x1b]8133;e\x07"));
+}

@@ -253,7 +253,13 @@ them. It is spoken over its standard input and output ([docs/PROTOCOL.md](docs/P
   images (kitty graphics) or the mouse mode that reports pixels, and the
   title comes back only if the program set one. The screen keeps the size of the last client that said one (once the
   program has ended it keeps the size it ended at).
-- **A replaced or restarted relay rebuilds the screen from the journal**: from
+- **A relay that is replaced leaves its screen to the next one**, in
+  `<id>.screen` in the socket directory, where only you can read it; the next
+  relay takes the file away and goes on from that screen. The file holds what
+  the terminal shows and its scrollback, and not the line being typed. A relay
+  from a version that left none is followed by one that rebuilds, as after a
+  crash.
+- **A relay restarted after a crash rebuilds the screen from the journal**: from
   its start if nothing was dropped and the journal is not very large, else from
   the first line break in the last 64 MiB of it.
   A program that set modes or drew the screen long before that point (a
@@ -293,7 +299,7 @@ them. It is spoken over its standard input and output ([docs/PROTOCOL.md](docs/P
 - **Every `wait` holds one of a relay's 64 client places** while it waits, so
   very many of them can keep an app from connecting to the session.
 - **The keys `send-key` sends are as right as the relay's idea of the
-  terminal's modes.** A relay that was replaced or restarted rebuilds its screen
+  terminal's modes.** A relay restarted after a crash rebuilds its screen
   from the journal (see above), and until the program sets its modes again they
   can be approximate: `send-key up` can briefly send the sequence for the other
   cursor mode.

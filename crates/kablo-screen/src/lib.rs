@@ -96,6 +96,23 @@ use alacritty_terminal::vte::ansi::{ClearMode, Handler, Processor, Timeout};
 pub use keys::{Key, Modes, Mods};
 pub use status::{Notice, Status};
 
+/// What a screen leaves for the one that takes its place when the relay that kept it is replaced
+/// ([`Screen::leave`], [`Screen::after`]): the screen itself, which the stream the next relay can
+/// still read may no longer say (a program that moved to the alternate screen, set a mode or
+/// named the window long ago and has printed a lot since).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    /// The size the bytes were written for.
+    pub columns: u16,
+    /// The size the bytes were written for.
+    pub rows: u16,
+    /// A forget of the scrollback waits for the program to give the primary screen back
+    /// ([`Screen::forget_history`]).
+    pub forgetting: bool,
+    /// The screen as [`Screen::image`] writes it, without the shell's marks.
+    pub bytes: Vec<u8>,
+}
+
 use image::Size;
 use tail::Tail;
 
@@ -177,6 +194,21 @@ impl EventListener for Recorder {
             }
             _ => {}
         }
+    }
+}
+
+/// The shell's marks as a stream tells them, read without a screen: for the part of the stream
+/// that a screen which came after another stands past and did not read
+/// ([`Screen::marks_before`]).
+#[derive(Default)]
+pub struct MarksRead {
+    tail: Tail,
+}
+
+impl MarksRead {
+    /// Reads the next bytes of the stream. Any split of the stream into calls reads the same.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.tail.feed(bytes);
     }
 }
 
@@ -265,10 +297,21 @@ impl Screen {
         left
     }
 
+    /// Gives a screen that came after another ([`Screen::after`]) the shell's marks of the
+    /// stream it stands past, as `read` found them in what is still held of it. The screen read
+    /// none of that part, and the line the person is typing is told nowhere else: it is not
+    /// written down for the next relay. What the program reported in that part is not known
+    /// from it ([`Screen::take_marks`] says what was).
+    pub fn marks_before(&mut self, read: MarksRead) {
+        *self.tail.marks_mut() = read.tail.into_marks();
+        self.status_unknown();
+    }
+
     /// The shell's marks from the screen this one comes after: `left` is its
     /// [`Screen::marks_left`], `since` the stream from where it stood to where this screen stands.
-    /// They take the place of the ones this screen read, which came from a part of that same
-    /// stream, except for the line the person is typing when that is the newest it read. The
+    /// They take the place of the ones this screen read or was given ([`Screen::marks_before`]),
+    /// which came from a part of that same stream, except for the line the person is typing
+    /// when that is the newest of them. The
     /// status is the one `left` wrote, and when `left` has none (the relay before kept none) the
     /// records are not known ([`Status::known`]).
     pub fn take_marks(&mut self, left: &[u8], since: &[u8]) {
@@ -384,5 +427,44 @@ impl Screen {
         self.heard.take_replies();
         self.heard.lock().replies = pending;
         image
+    }
+
+    /// The screen for the relay that takes over from the one that kept it: what
+    /// [`Screen::image`] writes, without the shell's marks and without what the program
+    /// reported. Those go their own way ([`Screen::marks_left`]), which leaves out the line
+    /// the person is typing; what is left here is written down too, and that line is not to
+    /// be. The open sequence the stream stopped in ends it, as it ends an image, so the stream
+    /// goes on right after it.
+    ///
+    /// The screen is spent: the writer takes the terminal apart to read what it keeps
+    /// private, and a relay that leaves has no use for it any more.
+    pub fn leave(mut self) -> Left {
+        let (columns, rows) = self.size();
+        let heard = self.heard.clone();
+        let (mut bytes, _) = image::encode(&mut self.term, &move || heard.title());
+        self.tail.kept().write(&mut bytes);
+        bytes.extend_from_slice(self.tail.bytes());
+        Left {
+            columns,
+            rows,
+            forgetting: self.forgetting,
+            bytes,
+        }
+    }
+
+    /// The screen that comes after the one that left `left`, keeping `history` rows of
+    /// scrollback: fed the stream from where that one stood, it shows what that one would
+    /// have. It has no marks and knows nothing of what the program reported
+    /// ([`Screen::take_marks`] gives it both), and a forget that waited still waits.
+    pub fn after(left: &Left, history: usize) -> Self {
+        let mut screen = Self::new(left.columns, left.rows, history);
+        screen.feed(&left.bytes);
+        // What is left holds no question, and whatever reading it said is nobody's to hear.
+        screen.heard.take_replies();
+        screen.status_unknown();
+        if left.forgetting {
+            screen.forget_history();
+        }
+        screen
     }
 }

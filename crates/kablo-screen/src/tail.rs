@@ -167,6 +167,11 @@ impl Tail {
         &mut self.marks
     }
 
+    /// The marks this tail followed, for a screen that did not read the stream they are in.
+    pub(crate) fn into_marks(self) -> Marks {
+        self.marks
+    }
+
     /// The marks told by `left`, sequences as [`Marks::write_lasting`] writes them and the status
     /// after them, and by `since`, the stream after them, in place of the ones this tail
     /// followed; `also` is one more, the newest. What this tail is in the middle of stays.

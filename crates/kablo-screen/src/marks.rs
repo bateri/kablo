@@ -27,10 +27,11 @@
 //!   with `bt_remote=`), so the last of a kind is kept for each such name apart from the
 //!   others; the value is not part of the name.
 //!
-//! **A relay that is replaced leaves its marks to the next** ([`Marks::write_lasting`]): the next
-//! one builds its screen from what the ring holds, and the ring of a program that has printed a
-//! lot no longer holds the marks of the command it runs. What is left is written down on its way
-//! to the next relay, so `u`, the line the person is typing, is not part of it.
+//! **A relay that is replaced leaves its marks to the next** ([`Marks::write_lasting`]): the ring
+//! of a program that has printed a lot no longer holds the marks of the command it runs. What is
+//! left is written down on its way to the next relay, so `u`, the line the person is typing, is
+//! not part of it: the next relay reads it from what the ring holds, with the other marks that
+//! are still there ([`crate::MarksRead`]).
 //!
 //! A mark longer than its limit ([`MARK_LIMIT`], [`DOCK_LIMIT`]) is not one a terminal takes
 //! and is not kept; one of a kind where only the last counts takes the kind's last away, so

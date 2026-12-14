@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use kablo_screen::Screen;
+use kablo_screen::{Left, MarksRead, Screen};
 
 use crate::journal::Journal;
 
@@ -56,10 +56,12 @@ pub(crate) enum Feed {
 /// Bytes of the journal given to the screen in one piece.
 pub(crate) const SCREEN_CHUNK: usize = 64 * 1024;
 
-/// How much of the journal a relay that takes over reads to build its screen:
-/// the last this many bytes. Replaying a journal of a gigabyte before the first
-/// client is served would be a pause the swap is meant not to have, and what
-/// the screen shows rarely depends on output that old.
+/// How much of the journal a relay that was left no screen reads to build its
+/// own (one that starts after a crash, or after a relay from before screens
+/// were left), and how much one that was left a screen reads for the shell's
+/// marks: the last this many bytes. Replaying a journal of a gigabyte before
+/// the first client is served would be a pause the swap is meant not to have,
+/// and what the screen shows rarely depends on output that old.
 pub(crate) const REPLAY_LIMIT: u64 = 64 << 20;
 
 /// How many times the screen is begun again while a relay that is still
@@ -83,6 +85,18 @@ pub(crate) enum Piece {
     Lapped,
 }
 
+/// What a screen leaves the relay that takes over ([`ScreenState::leave`]).
+pub(crate) struct Leaving {
+    /// The offset after the last journal byte the screen had been given.
+    pub(crate) at: u64,
+    /// The screen's [`ScreenState::last_reply`].
+    pub(crate) last_reply: u64,
+    /// The shell's marks and the program's status (`Screen::marks_left`).
+    pub(crate) marks: Vec<u8>,
+    /// The screen itself.
+    pub(crate) screen: Left,
+}
+
 /// The screen and where it stands in the journal.
 pub(crate) struct ScreenState {
     pub(crate) screen: Screen,
@@ -90,16 +104,17 @@ pub(crate) struct ScreenState {
     pub(crate) at: u64,
     /// The journal's floor (where the past was last forgotten) that the screen has been
     /// brought to: it forgot its scrollback on reaching it, or began after it and had
-    /// none from before to forget. A relay that starts builds its screen from what the ring
-    /// still holds and forgets at the floor on the way, as the one before it did when it was
-    /// asked.
+    /// none from before to forget. A relay that builds its screen from what the ring still
+    /// holds forgets at the floor on the way, as the one before it did when it was asked; one
+    /// that begins from the screen it was left has a screen that had forgotten already.
     pub(crate) forgotten: u64,
     /// The end of the last stretch of output that held a question the terminal
     /// had an answer for, whoever sent it to the program (this relay with
     /// nobody attached, or a client's own terminal). A relay that takes over
-    /// finds it again by feeding the screen the journal it holds, and counts
-    /// what it cannot replay as answered: a picture costs less than a program
-    /// answered twice.
+    /// is told it with the screen it is left; one that is left none finds it
+    /// again by feeding the screen the journal it holds, and counts what it
+    /// cannot replay as answered: a picture costs less than a program answered
+    /// twice.
     pub(crate) last_reply: u64,
     history: usize,
     /// Reused to carry journal bytes to the screen.
@@ -210,6 +225,82 @@ impl ScreenState {
         self.at = replay_start(journal, REPLAY_LIMIT);
         self.forgotten = 0;
         self.observe();
+    }
+
+    /// What this screen leaves the relay that takes over ([`Leaving`]). The screen is spent by
+    /// being written ([`Screen::leave`]); a blank one stands in its place, for a relay that is
+    /// on its way out.
+    pub(crate) fn leave(&mut self) -> Leaving {
+        let marks = self.screen.marks_left();
+        let (columns, rows) = self.screen.size();
+        let screen = std::mem::replace(&mut self.screen, Screen::new(columns, rows, 0));
+        Leaving {
+            at: self.at,
+            last_reply: self.last_reply,
+            marks,
+            screen: screen.leave(),
+        }
+    }
+
+    /// Begins the screen from what the relay before this one left, which stood at `at`: the
+    /// screen that relay kept, not the one the bytes the ring still holds would build. Those
+    /// may no longer say what it knew (the alternate screen a program moved to, the modes it
+    /// set and the title it gave before it printed more than the ring holds). Fed the journal
+    /// from `at` on, the screen is the one that relay would have had. `last_reply` is that
+    /// relay's ([`ScreenState::last_reply`]): the part it found it in is not read again.
+    ///
+    /// `false`, and the screen stays as it was begun, when the ring no longer holds the
+    /// stream from `at` or `at` is past its end: what was left cannot be brought up to now.
+    pub(crate) fn come_after(
+        &mut self,
+        left: &Left,
+        at: u64,
+        last_reply: u64,
+        journal: &Journal,
+    ) -> bool {
+        if at > journal.total() || at < journal.ring_from() {
+            return false;
+        }
+        let size = self.screen.size();
+        let mut screen = Screen::after(left, self.history);
+        // The terminal may have another size than the one that relay last gave its screen.
+        if screen.size() != size {
+            screen.resize(size.0, size.1);
+        }
+        // What was left carries none of the shell's marks. The ones before `at` are read from
+        // what the ring holds of that part, as a relay that built its screen from the ring
+        // read them: the line the person is typing is told nowhere else. A ring that is
+        // lapped meanwhile tells none of them.
+        let mut read = MarksRead::default();
+        let mut from = replay_start(journal, REPLAY_LIMIT);
+        while from < at {
+            let wanted = usize::try_from(at - from)
+                .unwrap_or(usize::MAX)
+                .min(self.scratch.len());
+            let got = self
+                .scratch
+                .get_mut(..wanted)
+                .and_then(|room| journal.copy_out(from, room));
+            match got {
+                Some(n) if n > 0 => {
+                    read.feed(self.scratch.get(..n).unwrap_or_default());
+                    from += n as u64;
+                }
+                _ => break,
+            }
+        }
+        if from == at {
+            screen.marks_before(read);
+        }
+        self.screen = screen;
+        self.at = at;
+        // That relay's screen had forgotten at the floor it stood past; one it had not
+        // reached is forgotten at on the way, as ever.
+        let floor = journal.floor();
+        self.forgotten = if at >= floor { floor } else { 0 };
+        self.last_reply = last_reply.min(at);
+        self.observe();
+        true
     }
 
     /// Has the screen forget its scrollback if it stands at the journal's floor, where

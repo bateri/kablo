@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use common::{Conn, Env, PATIENCE, rebuilt, same, viewing, whole};
 use kablo::link::Link;
-use kablo_proto::v1::{ErrorCode, Message, OFFSET_END, Packet, PacketDecoder, Size, View};
+use kablo_proto::v1::{Capture, ErrorCode, Message, OFFSET_END, Packet, PacketDecoder, Size, View};
 use kablo_proto::{SessionId, WIRE};
 
 const SH: [&str; 2] = ["--", "/bin/sh"];
@@ -521,6 +521,117 @@ fn a_relay_that_was_replaced_on_purpose_has_the_screen_too() {
     again.attach(OFFSET_END);
     again.type_in("echo still-$((2+3))\n");
     again.wait_for("still-5\r\n", 0);
+}
+
+/// A program that named the window, moved to the alternate screen and set its modes, and has
+/// printed more than the ring holds since: the relay that replaces the one that saw all of it
+/// still has that screen. Built from what the ring holds alone, it would be a primary screen
+/// with no title and no modes, and a terminal app that shows the program's own interface over
+/// the alternate screen would be refused it.
+#[test]
+fn a_relay_replaced_after_the_ring_lost_how_the_screen_came_to_be_still_has_the_screen() {
+    let mut env = Env::new();
+    let id = env.start("swap-left", &SMALL_RING);
+    let newer = env.newer_kablo("left");
+    let mut witness = env.connect(&id);
+    witness.attach(0);
+    // The title, the alternate screen, application cursor keys, bracketed paste and a mouse mode.
+    witness.type_in(
+        "printf '\\033]2;the editor\\007\\033[?1049h\\033[?1h\\033[?2004h\\033[?1002h\\033[?1006h'; echo entered\n",
+    );
+    witness.wait_for("entered\r\n", 0);
+    print_lines(&mut witness, 300);
+    let mut control = env.connect(&id);
+    settle(&mut control, &mut witness);
+    let moved = find(&witness.data, b"\x1b[?1049h").unwrap();
+    assert!(
+        (moved as u64) < control.status().retained_from,
+        "the ring no longer holds the move to the alternate screen"
+    );
+
+    let said = env
+        .kablo()
+        .arg("upgrade")
+        .arg(&id)
+        .arg(&newer)
+        .output()
+        .unwrap();
+    assert!(
+        said.status.success(),
+        "{}",
+        String::from_utf8_lossy(&said.stderr)
+    );
+    witness.until_closed();
+
+    let mut back = env.connect(&id);
+    back.attach_with_picture(OFFSET_END, 80, 24);
+    let picture = back.picture().clone();
+    let last = |needle: &[u8]| {
+        picture
+            .bytes
+            .windows(needle.len())
+            .rposition(|w| w == needle)
+    };
+    assert!(
+        last(b"\x1b[?1049h") > last(b"\x1b[?1049l"),
+        "the picture leaves its terminal on the alternate screen"
+    );
+    same(rebuilt(&picture, &[]), whole(&witness.data, 80, 24));
+    assert!(
+        !env.dir.join(format!("{id}.screen")).exists(),
+        "the relay that took over took the file away"
+    );
+
+    // And it goes on keeping it.
+    let mut again = env.connect(&id);
+    again.attach(OFFSET_END);
+    again.type_in("echo still-$((2+3))\n");
+    again.wait_for("still-5\r\n", 0);
+}
+
+/// The line the person is typing is not left in a file, and the relay that takes over does not
+/// read the part of the stream the screen it was left stands past. While the ring still holds
+/// the mark that tells the line, the picture tells it all the same.
+#[test]
+fn the_line_being_typed_is_told_after_a_relay_is_replaced_while_the_ring_holds_it() {
+    let mut env = Env::new();
+    let id = env.start("swap-typed", &SMALL_RING);
+    let newer = env.newer_kablo("typed");
+    let mut witness = env.connect(&id);
+    witness.attach(0);
+    print_lines(&mut witness, 300);
+    witness.type_in("printf '\\033]133;A;bt_block=2\\007\\033]8133;u;typed\\007mark-%s\\n' two\n");
+    witness.wait_for("mark-two\r\n", 0);
+    let mut control = env.connect(&id);
+    settle(&mut control, &mut witness);
+    assert!(control.status().retained_from > 0, "the ring wrapped");
+    // Nobody is attached and the screen has read all of it: the screen that is left stands
+    // past the mark.
+    drop(witness);
+    let (read_to, _, _) = control.read_text(Capture::default());
+    assert_eq!(read_to, control.status().offset);
+
+    let said = env
+        .kablo()
+        .arg("upgrade")
+        .arg(&id)
+        .arg(&newer)
+        .output()
+        .unwrap();
+    assert!(
+        said.status.success(),
+        "{}",
+        String::from_utf8_lossy(&said.stderr)
+    );
+
+    let mut back = env.connect(&id);
+    back.attach_with_picture(OFFSET_END, 80, 24);
+    let picture = &back.picture().bytes;
+    assert!(
+        find(picture, b"\x1b]8133;u;typed\x07").is_some(),
+        "{:?}",
+        String::from_utf8_lossy(picture)
+    );
 }
 
 /// How many times the stream holds `needle`.

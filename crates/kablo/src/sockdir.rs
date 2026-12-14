@@ -16,7 +16,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
 use kablo_proto::SessionId;
-use kablo_proto::v1::MAX_LABEL;
+use kablo_proto::v1::{MAX_COLS, MAX_LABEL, MAX_ROWS};
 
 use crate::sys;
 
@@ -227,6 +227,135 @@ pub fn take_marks(dir: &Path, id: &SessionId) -> Option<(u64, Vec<u8>)> {
     Some((offset, bytes.get(end + 1..)?.to_vec()))
 }
 
+/// The most of a screen a relay leaves, and the most a file of one is believed to hold: a screen
+/// with more in it is not left, and the next relay builds its own from what the journal holds.
+/// A full scrollback of the default 2 000 rows, 160 columns wide, is a third of a megabyte.
+pub const SCREEN_LIMIT: usize = 64 * 1024 * 1024;
+
+/// How a file of a screen begins: what it is, and the version of what follows.
+const SCREEN_MAGIC: &str = "kablo-screen 1";
+
+/// The longest first line of a file of a screen: the magic and six numbers.
+const SCREEN_HEADER: usize = 128;
+
+/// The screen a relay that is replaced leaves for the relay that takes over
+/// (`kablo_screen::Screen::leave`), and where in the stream it stood.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftScreen {
+    /// The offset after the last byte of the stream the screen had been given.
+    pub offset: u64,
+    /// The size the screen was, which `bytes` are written for.
+    pub columns: u16,
+    /// The size the screen was, which `bytes` are written for.
+    pub rows: u16,
+    /// A forget of the scrollback waits for the program to leave the alternate screen.
+    pub forgetting: bool,
+    /// The end of the last stretch of the stream, up to `offset`, that held a question the
+    /// terminal had an answer for: the next relay does not read that part again to find it.
+    pub last_reply: u64,
+    /// The screen as bytes that build it, without the shell's marks.
+    pub bytes: Vec<u8>,
+}
+
+/// The file a relay that is replaced leaves its screen in, beside its marks ([`marks_path`]):
+/// what the stream the next relay can still read may no longer say (the alternate screen a
+/// program moved to, the modes it set and the title it gave long ago). It holds one line (what
+/// it is, the offset, the size, whether a forget waits, where the last answered question ended
+/// and how many bytes follow) and then the screen. It stands from the moment the first relay lets go until the next is told to go
+/// on, and holds what the terminal shows and its scrollback, never the line the person is typing:
+/// that is a mark, and marks are not in it. Its name does not end in `.sock`.
+pub fn screen_path(dir: &Path, id: &SessionId) -> PathBuf {
+    dir.join(format!("{id}.screen"))
+}
+
+/// Leaves `left` for the relay that takes over session `id`. A screen over [`SCREEN_LIMIT`] is
+/// not left.
+pub fn write_screen(dir: &Path, id: &SessionId, left: &LeftScreen) -> io::Result<()> {
+    if left.bytes.len() > SCREEN_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the screen is more than a file of one holds",
+        ));
+    }
+    let mut bytes = format!(
+        "{SCREEN_MAGIC} {} {} {} {} {} {}\n",
+        left.offset,
+        left.columns,
+        left.rows,
+        u8::from(left.forgetting),
+        left.last_reply,
+        left.bytes.len()
+    )
+    .into_bytes();
+    bytes.extend_from_slice(&left.bytes);
+    write_whole(dir, &screen_path(dir, id), "screen", id, &bytes)
+}
+
+/// Takes the screen a relay left for this one. The file goes whatever it holds, and so does
+/// what a relay that was stopped while it wrote one left under another name; a file that is not
+/// what [`write_screen`] writes, whole, says nothing.
+pub fn take_screen(dir: &Path, id: &SessionId) -> Option<LeftScreen> {
+    use std::io::Read;
+    let path = screen_path(dir, id);
+    let opened = std::fs::File::open(&path);
+    let mut bytes = Vec::new();
+    let read = opened.and_then(|file| {
+        file.take((SCREEN_LIMIT + SCREEN_HEADER + 1) as u64)
+            .read_to_end(&mut bytes)
+    });
+    remove_screen(dir, id);
+    read.ok()?;
+    let end = bytes.iter().position(|&byte| byte == b'\n')?;
+    let header = std::str::from_utf8(bytes.get(..end)?).ok()?;
+    let mut fields = header.strip_prefix(SCREEN_MAGIC)?.split(' ');
+    // The magic is followed by a space: what `split` gives first is empty.
+    if fields.next() != Some("") {
+        return None;
+    }
+    let offset = fields.next()?.parse().ok()?;
+    let columns: u16 = fields.next()?.parse().ok()?;
+    let rows: u16 = fields.next()?.parse().ok()?;
+    let forgetting = match fields.next()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    let last_reply = fields.next()?.parse().ok()?;
+    let length: usize = fields.next()?.parse().ok()?;
+    let screen = bytes.get(end + 1..)?;
+    let sized = (1..=MAX_COLS).contains(&columns) && (1..=MAX_ROWS).contains(&rows);
+    if fields.next().is_some() || !sized || length > SCREEN_LIMIT || screen.len() != length {
+        return None;
+    }
+    Some(LeftScreen {
+        offset,
+        columns,
+        rows,
+        forgetting,
+        last_reply,
+        bytes: screen.to_vec(),
+    })
+}
+
+/// Takes away the screen a relay left for session `id`, and what a relay that was stopped
+/// while it wrote one left under another name ([`write_whole`]): nobody comes for either.
+pub fn remove_screen(dir: &Path, id: &SessionId) {
+    let _ = std::fs::remove_file(screen_path(dir, id));
+    let unfinished = format!(".{id}.screen.");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&unfinished))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// The name every mailbox starts with. The rest is the pid of the bridge that
 /// keeps it, and there is no `.sock` at the end: [`session_ids`] reads that
 /// ending as a session, and a mailbox is not one.
@@ -324,6 +453,105 @@ mod tests {
         let dir = PathBuf::from(format!("/tmp/kt-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    fn left(bytes: &[u8]) -> LeftScreen {
+        LeftScreen {
+            offset: 42,
+            columns: 80,
+            rows: 24,
+            forgetting: true,
+            last_reply: 7,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_screen_left_for_the_next_relay_is_taken_once_whole_and_read_by_this_user_alone() {
+        let dir = scratch("screen");
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = SessionId::new("shown").unwrap();
+        assert_eq!(take_screen(&dir, &id), None, "none left");
+        // A line break and the magic in the screen itself are the screen's.
+        let screen = left(b"\x1b[?1049hrows\nkablo-screen 1 0 0 0 0 0 0\nmore");
+        write_screen(&dir, &id, &screen).unwrap();
+        let mode = std::fs::metadata(screen_path(&dir, &id))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(take_screen(&dir, &id), Some(screen));
+        assert_eq!(take_screen(&dir, &id), None, "taken");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_whole_screen_says_nothing_and_goes_all_the_same() {
+        let dir = scratch("screen-odd");
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = SessionId::new("shown").unwrap();
+        for odd in [
+            // Cut short, longer than it says, of another version, of no size, not a screen.
+            &b"kablo-screen 1 42 80 24 0 7 9\nshort"[..],
+            b"kablo-screen 1 42 80 24 0 7 2\nlonger",
+            b"kablo-screen 2 42 80 24 0 7 5\nrows!",
+            b"kablo-screen 1 42 0 24 0 7 5\nrows!",
+            b"kablo-screen 1 42 80 24 2 7 5\nrows!",
+            b"kablo-screen 1 42 80 24 0 7 5 7\nrows!",
+            b"kablo-screen 1 42 80 24 0 5\nrows!",
+            b"kablo-screen 1 42 80 24 0 7 5",
+            b"42\n\x1b]133;C\x07",
+        ] {
+            std::fs::write(screen_path(&dir, &id), odd).unwrap();
+            assert_eq!(
+                take_screen(&dir, &id),
+                None,
+                "{:?}",
+                String::from_utf8_lossy(odd)
+            );
+            assert!(!screen_path(&dir, &id).exists(), "it goes all the same");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_relay_stopped_while_it_wrote_a_screen_left_goes_with_the_screen() {
+        let dir = scratch("screen-half");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (id, other) = (
+            SessionId::new("p1").unwrap(),
+            SessionId::new("p13").unwrap(),
+        );
+        let half = dir.join(".p1.screen.4242");
+        let of_another = dir.join(".p13.screen.4242");
+        let its_marks = dir.join(".p1.marks.4242");
+        for path in [&half, &of_another, &its_marks] {
+            std::fs::write(path, "kablo-screen 1 42 80 24 0 7 99\nhalf").unwrap();
+        }
+        write_screen(&dir, &other, &left(b"rows")).unwrap();
+        assert_eq!(take_screen(&dir, &id), None);
+        assert!(!half.exists());
+        assert!(
+            of_another.exists() && its_marks.exists(),
+            "not this screen's"
+        );
+        assert_eq!(take_screen(&dir, &other), Some(left(b"rows")));
+        assert!(!of_another.exists());
+        std::fs::write(&half, "half").unwrap();
+        remove_screen(&dir, &id);
+        assert!(!half.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_screen_over_the_limit_is_not_left() {
+        let dir = scratch("screen-big");
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = SessionId::new("shown").unwrap();
+        let big = left(&vec![b'x'; SCREEN_LIMIT + 1]);
+        assert!(write_screen(&dir, &id, &big).is_err());
+        assert!(!screen_path(&dir, &id).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
