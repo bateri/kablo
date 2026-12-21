@@ -103,7 +103,7 @@ use std::time::{Duration, Instant};
 
 use kablo_proto::v1::{
     Capture, ClientName, DEFAULT_HISTORY, ErrorCode, Exit, MAX_CLIENTS, MAX_COLS, MAX_HISTORY,
-    MAX_ROWS, Message, OFFSET_END, Packet, PacketDecoder, Size, State, Status, Stroke,
+    MAX_ROWS, Message, NewSession, OFFSET_END, Packet, PacketDecoder, Size, State, Status, Stroke,
     TerminalState, View,
 };
 use kablo_proto::{SessionId, WIRE};
@@ -112,6 +112,7 @@ use crate::activity::Stamps;
 use crate::handshake::{Opening, Served};
 use crate::inner::{self, ADOPT_DESCRIPTORS, Decoder, INNER, ToRelay, ToWarden};
 use crate::journal::Journal;
+use crate::kept::{self, Keeping, Store};
 use crate::mirror::{
     self, Core, Feed, Piece, SCREEN_CHUNK, SCREEN_RESTARTS, ScreenState, Worker, replayed_mark,
 };
@@ -598,6 +599,13 @@ struct Relay {
     /// there was none to set aside: the relay is full.
     spare: Option<OwnedFd>,
     chunk: usize,
+    /// What is kept of the terminal on disk, once a `keep` named it.
+    keeping: Option<Keeping>,
+    /// The pipe a signal to stop comes through, once the terminal is kept: what it shows is
+    /// written before the relay ends.
+    stop: Option<OwnedFd>,
+    /// Whether a client was attached at the end of the last turn of the loop.
+    had_attached: bool,
 }
 
 enum Source {
@@ -605,6 +613,7 @@ enum Source {
     Listener,
     Master,
     Client(usize),
+    Stop,
 }
 
 impl Relay {
@@ -741,8 +750,17 @@ impl Relay {
             output_read: false,
             spare: None,
             chunk,
+            keeping: None,
+            stop: None,
+            had_attached: false,
         };
         relay.hold_spare();
+        if let Some(dir) = relay.directory() {
+            relay.keeping = Keeping::resume(&relay.id, &dir, relay.child_pid);
+            if relay.keeping.is_some() {
+                relay.heed_stop();
+            }
+        }
         Ok(relay)
     }
 
@@ -797,6 +815,10 @@ impl Relay {
                     sources.push(Source::Client(i));
                 }
             }
+            if let Some(stop) = &self.stop {
+                set.push(sys::want(stop.as_raw_fd(), libc::POLLIN));
+                sources.push(Source::Stop);
+            }
             // The look after output or input waits on the clock, and only while
             // there is someone to tell (attached, or watching).
             if self.exit.is_some() || self.listening() == 0 {
@@ -829,6 +851,7 @@ impl Relay {
                             self.client_readable(*i);
                         }
                     }
+                    Source::Stop => self.stop_signalled(),
                 }
             }
             self.answer_questions();
@@ -845,10 +868,13 @@ impl Relay {
             }
             self.deliver_if_due(Instant::now());
             self.stop_waiting_for_a_client(Instant::now());
+            self.tend_the_kept(Instant::now());
             if self.is_orphaned() {
                 self.quit = true;
             }
-            if self.quit {
+            // A program that ended takes its record with it a moment later; the relay stays for
+            // that moment (within the warden's wait for a relay it told to quit).
+            if self.quit && !self.keeping.as_ref().is_some_and(Keeping::is_ending) {
                 // The terminal is not read any more: what was typed and not
                 // yet taken is the last thing this relay does for it.
                 self.flush_input();
@@ -921,6 +947,10 @@ impl Relay {
                 self.baseline_stamps();
                 self.live = true;
                 self.reading = true;
+                // The relay before this one may not have written what it last read.
+                if let Some(keeping) = &mut self.keeping {
+                    keeping.arm(Instant::now());
+                }
                 if self.exit.is_some() {
                     self.drain_to_the_end();
                 }
@@ -931,6 +961,9 @@ impl Relay {
             }
             ToRelay::ChildEnded(exit) => {
                 self.exit = Some(exit);
+                if let Some(keeping) = &mut self.keeping {
+                    keeping.ended(Instant::now());
+                }
                 if self.reading {
                     self.drain_to_the_end();
                 } else {
@@ -1069,6 +1102,9 @@ impl Relay {
             // The only clock this takes; what was read is not looked at.
             self.output_at = sys::unix_now();
             self.settle.arm(Instant::now());
+            if let Some(keeping) = &mut self.keeping {
+                keeping.arm(Instant::now());
+            }
         }
     }
 
@@ -1852,7 +1888,8 @@ impl Relay {
                 self.tell_the_others(&now, i);
                 self.queue(i, Some(self.id.clone()), Message::TerminalState(now));
             }
-            Message::Forget => self.forget(i),
+            Message::Forget { memory_only } => self.forget(i, memory_only),
+            Message::Keep(request) => self.keep_it(request),
             Message::DropInput => self.drop_input(i),
             Message::Label(_) => self.error(
                 i,
@@ -1861,6 +1898,18 @@ impl Relay {
             ),
             Message::Terminate { force } => {
                 if self.chan_alive {
+                    // The person ends it: its record goes first.
+                    if let Some(keeping) = self.keeping.take() {
+                        keeping.remove();
+                    } else if let (Some(store), Some(dir)) = (Store::open(), self.directory()) {
+                        // Kept by another relay, or said of another shell of this number.
+                        if store
+                            .request(&self.id)
+                            .is_ok_and(|record| record.is_some_and(|record| record.sockets == dir))
+                        {
+                            store.remove(&self.id);
+                        }
+                    }
                     self.send_warden(&ToWarden::Terminate { force });
                 } else {
                     self.error(i, ErrorCode::UNAVAILABLE, "the session's warden is gone");
@@ -2060,7 +2109,7 @@ impl Relay {
     /// A client asks the session to forget its past: the screen drops its scrollback
     /// and a client that comes for bytes before this moment is sent a picture, as if the
     /// ring had lapped. Those who are attached are not touched (see the journal's header).
-    fn forget(&mut self, i: usize) {
+    fn forget(&mut self, i: usize, memory_only: bool) {
         if !self.is_attached(i) {
             return self.error(i, ErrorCode::NOT_ATTACHED, "attach first");
         }
@@ -2071,6 +2120,104 @@ impl Relay {
         let mut state = self.core.lock();
         self.journal.set_floor(state.at);
         state.reach_floor(&self.journal);
+        let size = state.screen.size();
+        drop(state);
+        if !memory_only && let Some(keeping) = &mut self.keeping {
+            keeping.forget(size);
+        }
+    }
+
+    /// A `keep`: from now on the terminal is kept on disk, to be started again as `request`
+    /// says. A session whose program ended is not kept.
+    fn keep_it(&mut self, request: NewSession) {
+        let Some(dir) = self.directory() else {
+            return;
+        };
+        if self.exit.is_some() {
+            return;
+        }
+        let directory = self.shell_directory();
+        let said = Keeping::say(
+            &mut self.keeping,
+            &self.id,
+            &dir,
+            self.child_pid,
+            request,
+            directory,
+        );
+        // A record that cannot be written (a full disk, a later kablo's) is left as it is.
+        if said.is_err() {
+            return;
+        }
+        if let Some(keeping) = &mut self.keeping {
+            keeping.arm(Instant::now());
+            self.heed_stop();
+        }
+    }
+
+    /// Takes a signal to stop through a pipe, so that what is kept is written first.
+    fn heed_stop(&mut self) {
+        if self.stop.is_none() {
+            self.stop = sys::signal_pipe(&[libc::SIGTERM]).ok();
+        }
+    }
+
+    /// Told to stop: what is kept is written, and the signal then does what it would have done.
+    /// A record whose program ended a moment ago stays: a shutdown ends the shell first now
+    /// and then.
+    fn stop_signalled(&mut self) {
+        let signalled = self
+            .stop
+            .as_ref()
+            .and_then(|stop| sys::signal_in(stop.as_fd()));
+        if signalled != Some(libc::SIGTERM) {
+            return;
+        }
+        self.write_kept();
+        sys::release_signals(&[libc::SIGTERM]);
+        sys::raise(libc::SIGTERM);
+    }
+
+    /// The directory the shell is in, else the one it last said it is in on this machine.
+    fn shell_directory(&mut self) -> Option<Vec<u8>> {
+        procinfo::shell_directory(self.child_pid).or_else(|| {
+            self.catch_up();
+            let said = self.core.lock().screen.directories();
+            kept::directory_said(&said, &sys::host_name())
+        })
+    }
+
+    /// Writes what the screen shows now to the terminal's record.
+    fn write_kept(&mut self) {
+        if self.keeping.is_none() {
+            return;
+        }
+        self.catch_up();
+        self.feed_screen(Feed::Spent);
+        let directory = self.shell_directory();
+        if let Some(keeping) = &mut self.keeping {
+            keeping.write(&self.core.lock().screen, directory);
+        }
+    }
+
+    /// The end of a turn of the loop: the record goes once its program has ended long enough
+    /// ago, and is written when its time comes or when the last client has left.
+    fn tend_the_kept(&mut self, now: Instant) {
+        let attached = self.attached() > 0;
+        let left = self.had_attached && !attached;
+        self.had_attached = attached;
+        let Some(keeping) = &mut self.keeping else {
+            return;
+        };
+        if keeping.is_gone(now) {
+            if let Some(keeping) = self.keeping.take() {
+                keeping.remove();
+            }
+            return;
+        }
+        if keeping.fire(now) || left {
+            self.write_kept();
+        }
     }
 
     /// A client asks the session to drop the input the program has not read: what the
@@ -2657,6 +2804,9 @@ impl Relay {
             pause,
             dropped_behind,
             first_client,
+            self.keeping
+                .as_ref()
+                .and_then(|keeping| keeping.timeout(now)),
         ]
         .into_iter()
         .flatten()
@@ -2835,6 +2985,9 @@ mod tests {
             output_read: false,
             spare: None,
             chunk: 4096,
+            keeping: None,
+            stop: None,
+            had_attached: false,
         };
         let _ = std::fs::remove_file(&path);
         (relay, pty.slave)
@@ -3463,6 +3616,36 @@ mod tests {
         assert_eq!(timer(&relay, now), relay.settle.timeout(now));
         relay.settle.cancel();
         assert_eq!(timer(&relay, now), None);
+    }
+
+    #[test]
+    fn a_kept_terminal_that_says_nothing_sets_no_timer() {
+        let (mut relay, _slave) = relay_over(Journal::create(1 << 20).unwrap());
+        let root = std::env::temp_dir().join(format!("krk{}", std::process::id()));
+        let record = kept::Record {
+            sockets: std::env::temp_dir(),
+            pid: relay.child_pid,
+            request: NewSession::default(),
+        };
+        relay.keeping = Some(Keeping::new(
+            Store::at(root.clone()),
+            relay.id.clone(),
+            record,
+        ));
+        let now = Instant::now();
+        assert_eq!(timer(&relay, now), None);
+        // Output arms one write, a while from then; more output does not put it off.
+        relay.keeping.as_mut().unwrap().arm(now);
+        relay
+            .keeping
+            .as_mut()
+            .unwrap()
+            .arm(now + Duration::from_secs(5));
+        assert_eq!(timer(&relay, now), Some(kept::WRITE_AFTER));
+        relay.tend_the_kept(now + kept::WRITE_AFTER);
+        assert!(root.join(relay.id.to_string()).join("screen").exists());
+        assert_eq!(timer(&relay, now + kept::WRITE_AFTER), None);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -4518,7 +4701,7 @@ mod tests {
         let (client, _far) = client_of(false);
         relay.clients.push(client);
         let total = relay.journal.total();
-        relay.forget(0);
+        relay.forget(0, false);
         assert_eq!(relay.journal.floor(), total);
         assert_eq!(relay.journal.retained_from(), total);
         // It had not been given a byte: the ring has them, and it is not the one the
@@ -4558,7 +4741,7 @@ mod tests {
         relay.clients.push(client);
         relay.feed_screen(Feed::Spent);
         let before = relay.core.lock().screen.text(10, false);
-        relay.forget(0);
+        relay.forget(0, false);
         assert_eq!(relay.journal.floor(), 0);
         assert_eq!(relay.core.lock().screen.text(10, false), before);
         let mut decoder = PacketDecoder::new();

@@ -59,7 +59,7 @@
 
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use kablo_proto::v1::stream::{self as wire, Incoming, IncomingDecoder};
 use kablo_proto::v1::{
@@ -68,6 +68,7 @@ use kablo_proto::v1::{
 use kablo_proto::{SessionId, WIRE};
 
 use crate::handshake::{Opening, Served};
+use crate::kept::Store;
 use crate::launch::{self, Failure};
 use crate::link::Link;
 use crate::mailbox::{self, Mailbox};
@@ -121,6 +122,10 @@ pub fn run(dir: PathBuf) -> u8 {
         }
     }
     let chunk = if sys::is_tty(output) { 512 } else { READ_CHUNK };
+    // Records of terminals that have not run for a month go when somebody connects.
+    if let Some(store) = Store::open() {
+        store.sweep(SystemTime::now());
+    }
     Bridge::new(dir, input, output, chunk).serve()
 }
 
@@ -499,7 +504,7 @@ impl Bridge {
                     // to hear it.
                     Message::Input(_)
                     | Message::Resize(_)
-                    | Message::Forget
+                    | Message::Forget { .. }
                     | Message::DropInput => {
                         return outgoing.push(Packet::error(
                             Some(id),
@@ -742,8 +747,9 @@ fn is_request(message: &Message) -> bool {
             | Message::Read(_)
             | Message::Wait
             | Message::Watch
-            | Message::Forget
+            | Message::Forget { .. }
             | Message::DropInput
+            | Message::Keep(_)
     )
 }
 

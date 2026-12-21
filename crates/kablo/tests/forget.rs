@@ -50,7 +50,7 @@ fn a_client_that_comes_after_a_forget_is_given_the_screen_and_no_scrollback() {
 
     // The client that is attached asks. The status after it is the relay's turn after the
     // forget: the past ends where it was asked.
-    witness.send(Message::Forget);
+    witness.send(Message::Forget { memory_only: false });
     let forgotten = witness.status();
     assert!(forgotten.retained_from > 0);
     assert!(forgotten.retained_from <= forgotten.offset);
@@ -95,7 +95,7 @@ fn a_forget_from_a_connection_that_is_not_attached_is_refused_and_forgets_nothin
     witness.wait_for("marker-42\r\n", 0);
 
     let mut idle = env.connect(&id);
-    idle.send(Message::Forget);
+    idle.send(Message::Forget { memory_only: false });
     idle.until("an error", |c| !c.errors.is_empty());
     assert_eq!(idle.errors[0].0, ErrorCode::NOT_ATTACHED);
     assert!(!idle.closed, "and the connection goes on");
@@ -109,7 +109,7 @@ fn a_forget_goes_through_the_bridge_to_the_session_it_names() {
     let mut bridge = Bridge::start(&env);
 
     // Nothing is attached through this connection: said at once.
-    bridge.send(Some(&id), Message::Forget);
+    bridge.send(Some(&id), Message::Forget { memory_only: false });
     let (session, code, _) = bridge.next_error();
     assert_eq!(
         (session.as_deref(), code),
@@ -120,7 +120,7 @@ fn a_forget_goes_through_the_bridge_to_the_session_it_names() {
     bridge.type_in(&id, "echo marker-$((6*7))\n");
     bridge.wait_for(&id, "marker-42\r\n");
     assert_eq!(bridge.status(&id).retained_from, 0);
-    bridge.send(Some(&id), Message::Forget);
+    bridge.send(Some(&id), Message::Forget { memory_only: false });
     let status = bridge.status(&id);
     assert!(status.retained_from > 0 && status.retained_from <= status.offset);
 }

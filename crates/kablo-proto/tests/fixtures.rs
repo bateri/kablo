@@ -546,7 +546,16 @@ fn messages() -> Vec<(&'static str, Packet)> {
         ("watch", work(Message::Watch)),
         ("label", work(Message::Label("deploy".into()))),
         ("label_clear", work(Message::Label(String::new()))),
-        ("forget", work(Message::Forget)),
+        ("forget", work(Message::Forget { memory_only: false })),
+        ("forget_memory", work(Message::Forget { memory_only: true })),
+        (
+            "keep",
+            work(Message::Keep(with(NewSession::default(), |new| {
+                new.argv = vec![b"/bin/zsh".to_vec(), b"-l".to_vec()];
+                new.env = vec![(b"TERM".to_vec(), b"xterm-256color".to_vec())];
+                new.history = Some(10_000);
+            }))),
+        ),
         ("drop_input", work(Message::DropInput)),
         (
             "screen_text",
@@ -2547,7 +2556,8 @@ fn the_new_kinds_have_names_and_the_kinds_after_them_do_not() {
     assert_eq!(v1::kind_name(kind::LABEL), "label");
     assert_eq!(v1::kind_name(kind::FORGET), "forget");
     assert_eq!(v1::kind_name(kind::DROP_INPUT), "drop_input");
-    assert_eq!(v1::kind_name(0x15), "unknown");
+    assert_eq!(v1::kind_name(kind::KEEP), "keep");
+    assert_eq!(v1::kind_name(0x16), "unknown");
     assert_eq!(v1::kind_name(kind::STATE), "state");
     assert_eq!(v1::kind_name(kind::ASK_REPLY), "ask_reply");
     assert_eq!(v1::kind_name(kind::TICKET), "ticket");
@@ -3275,30 +3285,33 @@ fn a_label_is_sixty_four_bytes_at_most_and_an_empty_one_is_none() {
     assert_eq!(wire, fixture("new_empty"));
 }
 
-/// `forget` is a request with nothing to say, like `detach`: whatever follows its header is
-/// not read, and a reader that does not know the kind goes on past it (the kind after the
+/// `forget` says only whether it is memory alone that is forgotten, in the first byte after
+/// its header when there is one: what follows is not read. A reader that does not know the
+/// kind goes on past it (the kind after the
 /// last one this version has is to it what `forget` is to a reader from before it).
 #[test]
 fn a_forget_says_nothing_and_a_reader_that_does_not_know_it_reads_on() {
     assert_eq!(
         read_packet(&mut fixture("forget").as_slice()).unwrap(),
-        Some(work(Message::Forget))
+        Some(work(Message::Forget { memory_only: false }))
     );
-    let with_bytes = raw(kind::FORGET, 0, "work", &[1, 2, 3]);
-    assert_eq!(
-        read_packet(&mut with_bytes.as_slice()).unwrap(),
-        Some(work(Message::Forget))
-    );
+    for (body, memory_only) in [(&[1, 2, 3][..], true), (&[0, 2, 3], false), (&[2], false)] {
+        let with_bytes = raw(kind::FORGET, 0, "work", body);
+        assert_eq!(
+            read_packet(&mut with_bytes.as_slice()).unwrap(),
+            Some(work(Message::Forget { memory_only }))
+        );
+    }
 
     // `read_packet` passes over a frame of a kind it has no name for and gives the next.
-    let mut stream = raw(0x15, 0, "work", &[1, 2, 3]);
+    let mut stream = raw(0x16, 0, "work", &[1, 2, 3]);
     stream.extend(fixture("forget"));
-    stream.extend(raw(0x15, 0, "work", &[]));
+    stream.extend(raw(0x16, 0, "work", &[]));
     stream.extend(fixture("wait"));
     let mut reader = stream.as_slice();
     assert_eq!(
         read_packet(&mut reader).unwrap(),
-        Some(work(Message::Forget))
+        Some(work(Message::Forget { memory_only: false }))
     );
     assert_eq!(read_packet(&mut reader).unwrap(), Some(work(Message::Wait)));
     assert_eq!(
@@ -3324,9 +3337,9 @@ fn a_drop_input_says_nothing_and_a_reader_that_does_not_know_it_reads_on() {
     assert_eq!(Message::DropInput.kind(), kind::DROP_INPUT);
     assert_ne!(kind::DROP_INPUT, kind::FORGET);
 
-    let mut stream = raw(0x15, 0, "work", &[1, 2, 3]);
+    let mut stream = raw(0x16, 0, "work", &[1, 2, 3]);
     stream.extend(fixture("drop_input"));
-    stream.extend(raw(0x15, 0, "work", &[]));
+    stream.extend(raw(0x16, 0, "work", &[]));
     stream.extend(fixture("forget"));
     let mut reader = stream.as_slice();
     assert_eq!(
@@ -3335,7 +3348,7 @@ fn a_drop_input_says_nothing_and_a_reader_that_does_not_know_it_reads_on() {
     );
     assert_eq!(
         read_packet(&mut reader).unwrap(),
-        Some(work(Message::Forget))
+        Some(work(Message::Forget { memory_only: false }))
     );
     assert_eq!(
         read_packet(&mut reader).unwrap(),

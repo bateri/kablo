@@ -26,6 +26,14 @@ section is not released.
 
 ## [Unreleased]
 
+### Added
+
+- **A terminal can be kept on disk.** bateri can ask kablo to keep how a terminal was started and what it shows, so that it can be started again later. The screen and history are then written to `~/.local/share/bateri/kept/`, readable only by you, and removed when you end the terminal or its program exits; the line being typed is never in them.
+
+### Changed
+
+- **`kablo-proto`: `Message::Forget` is now `Message::Forget { memory_only }`,** and there is a new message, `keep`. Forgetting with `memory_only: false` also empties what is kept on disk.
+
 ### Fixed
 
 - **A full-screen program keeps its screen when kablo is updated under it.** A relay that was replaced built its screen again from the last 8 MiB of output, so a program that had moved to the alternate screen, set its modes or named the window before that came back on the main screen without them. The relay now leaves its screen to the next one in `<id>.screen` in the socket directory, where only you can read it, and the next relay takes the file away; the line being typed is not in it. This starts with the relay that is replaced: one from before this version leaves none.

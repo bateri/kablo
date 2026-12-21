@@ -21,6 +21,7 @@ mod drive;
 mod handshake;
 pub mod inner;
 mod journal;
+pub mod kept;
 mod launch;
 pub mod link;
 mod listing;

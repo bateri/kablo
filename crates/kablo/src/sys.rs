@@ -967,6 +967,22 @@ pub fn signal_pipe(signals: &[libc::c_int]) -> io::Result<OwnedFd> {
     Ok(read)
 }
 
+/// Sends `signal` to this process.
+pub fn raise(signal: libc::c_int) {
+    // SAFETY: `raise` takes a signal number and nothing else.
+    unsafe { libc::raise(signal) };
+}
+
+/// This machine's name, empty when it cannot be told.
+pub fn host_name() -> Vec<u8> {
+    let mut name = [0u8; 256];
+    // SAFETY: `name` is a writable buffer of the length passed.
+    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 {
+        return Vec::new();
+    }
+    name.iter().copied().take_while(|&byte| byte != 0).collect()
+}
+
 /// A signal waiting in the signal pipe, if one is.
 pub fn signal_in(signals: BorrowedFd<'_>) -> Option<i32> {
     let mut byte = [0u8; 1];

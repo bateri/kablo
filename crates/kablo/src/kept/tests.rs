@@ -1,0 +1,336 @@
+use std::os::unix::fs::PermissionsExt;
+
+use kablo_proto::SessionId;
+use kablo_proto::v1::NewSession;
+
+use super::*;
+
+/// A store in a directory of this test's, removed when it goes.
+struct Scratch {
+    root: PathBuf,
+    store: Store,
+}
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let root = std::env::temp_dir().join(format!("kk{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::at(root.join("kept"));
+        Scratch { root, store }
+    }
+
+    fn screen_file(&self) -> PathBuf {
+        self.store.dir(&id("p1")).unwrap().join(SCREEN)
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        std::fs::read(self.screen_file()).unwrap()
+    }
+
+    fn lines(&self) -> Vec<Vec<u8>> {
+        self.store.screen(&id("p1")).unwrap().unwrap().lines
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn id(id: &str) -> SessionId {
+    SessionId::new(id).unwrap()
+}
+
+fn lines(numbers: std::ops::Range<u32>) -> Vec<Vec<u8>> {
+    numbers
+        .map(|n| format!("line {n}\r\n").into_bytes())
+        .collect()
+}
+
+fn write(scratch: &Scratch, file: &mut ScreenFile, lines: Vec<Vec<u8>>) {
+    file.write(&scratch.store, &id("p1"), (80, 24), lines)
+        .unwrap();
+}
+
+fn record_of(pid: u32) -> Record {
+    let mut request = NewSession::default();
+    request.argv = vec![b"/bin/sh".to_vec()];
+    request.env = vec![(b"TERM".to_vec(), b"xterm-256color".to_vec())];
+    request.cwd = Some(b"/tmp".to_vec());
+    request.history = Some(100);
+    Record {
+        sockets: PathBuf::from("/tmp/kablo-none"),
+        pid,
+        request,
+    }
+}
+
+#[test]
+fn a_record_comes_back_as_it_was_and_is_open_to_its_user_alone() {
+    let scratch = Scratch::new("record");
+    let record = record_of(42);
+    scratch.store.put_request(&id("p1"), &record).unwrap();
+    assert_eq!(scratch.store.request(&id("p1")), Ok(Some(record)));
+    assert_eq!(scratch.store.request(&id("p2")), Ok(None));
+    let dir = scratch.store.dir(&id("p1")).unwrap();
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&scratch.store.root), 0o700);
+    assert_eq!(mode(&dir.join(REQUEST)), 0o600);
+    let mut file = ScreenFile::default();
+    write(&scratch, &mut file, lines(0..3));
+    assert_eq!(mode(&scratch.screen_file()), 0o600);
+    scratch.store.remove(&id("p1"));
+    assert!(!dir.exists());
+}
+
+/// The formats as they were first written: they are read as long as kablo reads them.
+#[test]
+fn the_first_formats_are_read_byte_for_byte() {
+    let scratch = Scratch::new("fixture");
+    let dir = scratch.store.ensure(&id("p1")).unwrap();
+    let request: &[u8] = include_bytes!("fixtures/request-v1");
+    let screen: &[u8] = include_bytes!("fixtures/screen-v1");
+    std::fs::write(dir.join(REQUEST), request).unwrap();
+    std::fs::write(dir.join(SCREEN), screen).unwrap();
+    assert_eq!(scratch.store.request(&id("p1")), Ok(Some(record_of(42))));
+    let kept = scratch.store.screen(&id("p1")).unwrap().unwrap();
+    assert_eq!((kept.columns, kept.rows), (80, 24));
+    assert_eq!(kept.lines, lines(2..6));
+    // What is written today of the same things is the same bytes.
+    scratch.store.remove(&id("p1"));
+    scratch
+        .store
+        .put_request(&id("p1"), &record_of(42))
+        .unwrap();
+    assert_eq!(std::fs::read(dir.join(REQUEST)).unwrap(), request);
+    let mut file = ScreenFile::default();
+    write(&scratch, &mut file, lines(0..4));
+    write(&scratch, &mut file, lines(2..6));
+    assert_eq!(scratch.bytes(), screen);
+}
+
+#[test]
+fn a_later_kablos_record_is_left_as_it_is() {
+    let scratch = Scratch::new("newer");
+    let dir = scratch.store.ensure(&id("p1")).unwrap();
+    let request = b"KBKR\x02whatever";
+    let screen = b"KBKS\x02whatever";
+    std::fs::write(dir.join(REQUEST), request).unwrap();
+    std::fs::write(dir.join(SCREEN), screen).unwrap();
+    assert_eq!(scratch.store.request(&id("p1")), Err(Unreadable::Newer));
+    assert_eq!(scratch.store.screen(&id("p1")), Err(Unreadable::Newer));
+    assert!(scratch.store.put_request(&id("p1"), &record_of(1)).is_err());
+    let mut file = ScreenFile::default();
+    assert!(
+        file.write(&scratch.store, &id("p1"), (80, 24), lines(0..3))
+            .is_err()
+    );
+    assert_eq!(std::fs::read(dir.join(REQUEST)).unwrap(), request);
+    assert_eq!(std::fs::read(dir.join(SCREEN)).unwrap(), screen);
+}
+
+#[test]
+fn only_what_changed_is_added_to_the_file() {
+    let scratch = Scratch::new("diff");
+    let mut file = ScreenFile::default();
+    write(&scratch, &mut file, lines(0..10_000));
+    let whole = scratch.bytes();
+    // The history is full: a line arrives and the oldest goes, and the last line changes.
+    let mut next = lines(1..10_001);
+    *next.last_mut().unwrap() = b"changed\r\n".to_vec();
+    write(&scratch, &mut file, next.clone());
+    let after = scratch.bytes();
+    assert!(after.starts_with(&whole), "appended, not written anew");
+    assert!(
+        after.len() - whole.len() < 100,
+        "{}",
+        after.len() - whole.len()
+    );
+    assert_eq!(scratch.lines(), next);
+    // Nothing changed: nothing is written.
+    write(&scratch, &mut file, next.clone());
+    assert_eq!(scratch.bytes(), after);
+    // The size changed: a record says so.
+    file.write(&scratch.store, &id("p1"), (100, 30), next.clone())
+        .unwrap();
+    let kept = scratch.store.screen(&id("p1")).unwrap().unwrap();
+    assert_eq!((kept.columns, kept.rows), (100, 30));
+    assert_eq!(kept.lines, next);
+}
+
+#[test]
+fn the_same_lines_over_and_over_are_still_told_apart_from_new_ones() {
+    let scratch = Scratch::new("same");
+    let mut file = ScreenFile::default();
+    let yes = |n: usize| vec![b"y\r\n".to_vec(); n];
+    write(&scratch, &mut file, yes(1000));
+    write(&scratch, &mut file, yes(1001));
+    assert_eq!(scratch.lines(), yes(1001));
+    write(&scratch, &mut file, yes(5));
+    assert_eq!(scratch.lines(), yes(5));
+    write(&scratch, &mut file, lines(0..3));
+    assert_eq!(scratch.lines(), lines(0..3));
+    write(&scratch, &mut file, Vec::new());
+    assert!(scratch.lines().is_empty());
+}
+
+#[test]
+fn the_file_is_written_anew_when_the_dead_bytes_pass_the_live_ones() {
+    let scratch = Scratch::new("compact");
+    let mut file = ScreenFile::default();
+    let block = |from: u32| -> Vec<Vec<u8>> {
+        (from..from + 100)
+            .map(|n| format!("{n:0>1000}\r\n").into_bytes())
+            .collect()
+    };
+    for turn in 0..20 {
+        write(&scratch, &mut file, block(turn * 100));
+        let live: usize = block(turn * 100).iter().map(|line| line.len() + 4).sum();
+        assert!(scratch.bytes().len() <= 2 * live + 1000, "turn {turn}");
+        assert_eq!(scratch.lines(), block(turn * 100));
+    }
+}
+
+#[test]
+fn a_file_cut_at_any_byte_reads_as_the_records_before_the_cut() {
+    let scratch = Scratch::new("cut");
+    let mut file = ScreenFile::default();
+    write(&scratch, &mut file, lines(0..3));
+    let first = scratch.bytes().len();
+    write(&scratch, &mut file, lines(0..5));
+    let second = scratch.bytes().len();
+    write(&scratch, &mut file, lines(2..7));
+    let whole = scratch.bytes();
+    for cut in 0..whole.len() {
+        std::fs::write(scratch.screen_file(), &whole[..cut]).unwrap();
+        let read = scratch.store.screen(&id("p1"));
+        if cut < HEADER {
+            assert_eq!(read, Err(Unreadable::Broken), "cut at {cut}");
+            continue;
+        }
+        let expected = match cut {
+            _ if cut < first => lines(0..0),
+            _ if cut < second => lines(0..3),
+            _ => lines(0..5),
+        };
+        assert_eq!(read.unwrap().unwrap().lines, expected, "cut at {cut}");
+    }
+    // A changed byte is as good as a cut.
+    let mut torn = whole.clone();
+    *torn.last_mut().unwrap() ^= 1;
+    std::fs::write(scratch.screen_file(), &torn).unwrap();
+    assert_eq!(scratch.lines(), lines(0..5));
+}
+
+#[test]
+fn a_writer_that_finds_another_file_than_it_left_writes_it_anew() {
+    let scratch = Scratch::new("other");
+    let mut file = ScreenFile::default();
+    write(&scratch, &mut file, lines(0..3));
+    std::fs::write(scratch.screen_file(), b"KBKS\x01half a rec").unwrap();
+    write(&scratch, &mut file, lines(0..4));
+    assert_eq!(scratch.lines(), lines(0..4));
+    std::fs::remove_file(scratch.screen_file()).unwrap();
+    write(&scratch, &mut file, lines(0..4));
+    assert_eq!(scratch.lines(), lines(0..4));
+}
+
+#[test]
+fn a_write_that_cannot_be_made_leaves_the_old_file() {
+    let scratch = Scratch::new("full");
+    let mut file = ScreenFile::default();
+    write(&scratch, &mut file, lines(0..3));
+    let before = scratch.bytes();
+    let dir = scratch.store.dir(&id("p1")).unwrap();
+    // A whole write goes through another file of the directory, which cannot be made now.
+    let scratch_path = dir.join(format!(".{SCREEN}.{}", std::process::id()));
+    std::fs::create_dir(&scratch_path).unwrap();
+    let mut fresh = ScreenFile::default();
+    assert!(
+        fresh
+            .write(&scratch.store, &id("p1"), (80, 24), lines(0..9))
+            .is_err()
+    );
+    assert_eq!(scratch.bytes(), before);
+    assert_eq!(scratch.lines(), lines(0..3));
+}
+
+#[test]
+fn one_terminal_keeps_its_newest_lines_up_to_the_limit() {
+    let scratch = Scratch::new("limit");
+    let mut file = ScreenFile::default();
+    let line = |n: u32| format!("{n:0>1022}\r\n").into_bytes();
+    let many: Vec<Vec<u8>> = (0..9000).map(line).collect();
+    write(&scratch, &mut file, many);
+    let kept = scratch.lines();
+    assert_eq!(kept.len(), SCREEN_LIMIT / (1024 + 4));
+    assert_eq!(kept.last(), Some(&line(8999)));
+    assert!(scratch.bytes().len() <= SCREEN_LIMIT + 100);
+}
+
+#[test]
+fn terminals_over_the_total_cut_their_own_to_an_equal_share() {
+    let scratch = Scratch::new("share");
+    // Eight others whose files take the whole total.
+    let other = TOTAL_LIMIT / 8;
+    for n in 2..10 {
+        let dir = scratch.store.ensure(&id(&format!("p{n}"))).unwrap();
+        let file = std::fs::File::create(dir.join(SCREEN)).unwrap();
+        file.set_len(other).unwrap();
+    }
+    let mut file = ScreenFile::default();
+    let line = |n: u32| format!("{n:0>1022}\r\n").into_bytes();
+    write(&scratch, &mut file, (0..8000).map(line).collect());
+    let share = usize::try_from(TOTAL_LIMIT / 9).unwrap();
+    assert_eq!(scratch.lines().len(), share / (1024 + 4));
+    // The others' are not touched.
+    let second = scratch.store.dir(&id("p2")).unwrap().join(SCREEN);
+    assert_eq!(std::fs::metadata(second).unwrap().len(), other);
+}
+
+#[test]
+fn a_sweep_removes_old_records_of_terminals_that_do_not_run() {
+    let scratch = Scratch::new("sweep");
+    let sockets = scratch.root.join("s");
+    std::fs::create_dir_all(&sockets).unwrap();
+    let running = std::os::unix::net::UnixListener::bind(sockets.join("p2.sock")).unwrap();
+    let mut record = record_of(1);
+    record.sockets = sockets.clone();
+    for name in ["p1", "p2", "p3"] {
+        scratch.store.put_request(&id(name), &record).unwrap();
+    }
+    let now = SystemTime::now();
+    scratch.store.sweep(now + STALE - Duration::from_secs(60));
+    assert_eq!(scratch.store.ids().len(), 3, "not old yet");
+    scratch.store.sweep(now + STALE + Duration::from_secs(60));
+    // The one that runs keeps its record however old it is.
+    assert_eq!(scratch.store.ids(), vec![id("p2")]);
+    drop(running);
+}
+
+#[test]
+fn a_name_of_dots_never_leaves_the_store() {
+    let scratch = Scratch::new("dots");
+    for name in [".", "..", ".hidden"] {
+        assert_eq!(scratch.store.dir(&id(name)), None);
+        scratch.store.remove(&id(name));
+    }
+}
+
+#[test]
+fn the_directory_the_shell_said_is_this_machines_newest() {
+    let urls = [
+        b"file://server/srv".to_vec(),
+        b"file://mac.local/Users/a%20b/%C3%BC".to_vec(),
+        b"file:///older".to_vec(),
+    ];
+    assert_eq!(
+        directory_said(&urls, b"Mac.local"),
+        Some("/Users/a b/ü".as_bytes().to_vec())
+    );
+    assert_eq!(directory_said(&urls, b"other"), Some(b"/older".to_vec()));
+    assert_eq!(directory_said(&urls[..1], b"other"), None);
+}

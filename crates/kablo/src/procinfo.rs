@@ -161,6 +161,45 @@ fn arg0_of(pid: u32) -> Option<Vec<u8>> {
     (!word.is_empty() && word.len() < ARG0_LIMIT).then(|| word.to_vec())
 }
 
+/// The directory the shell `pid` is in. The first process of a terminal may be one of another
+/// user that only waits for the shell (macOS' `login`), whose directory cannot be read: then
+/// it is its child's.
+pub(crate) fn shell_directory(pid: u32) -> Option<Vec<u8>> {
+    cwd_of(pid).or_else(|| children_of(pid).into_iter().find_map(cwd_of))
+}
+
+#[cfg(target_os = "linux")]
+fn children_of(pid: u32) -> Vec<u32> {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+        .filter_map(|child| child.parse().ok())
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn children_of(pid: u32) -> Vec<u32> {
+    let mut pids = [0 as libc::pid_t; 16];
+    let Ok(parent) = libc::pid_t::try_from(pid) else {
+        return Vec::new();
+    };
+    // SAFETY: `pids` is a writable buffer of the size passed.
+    let got = unsafe {
+        libc::proc_listchildpids(
+            parent,
+            pids.as_mut_ptr().cast(),
+            size_of_val(&pids) as libc::c_int,
+        )
+    };
+    if got <= 0 {
+        return Vec::new();
+    }
+    // The entries past the children stay zero, whatever the return value counts.
+    pids.iter()
+        .filter_map(|&pid| u32::try_from(pid).ok().filter(|&pid| pid > 0))
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 fn name_of(pid: u32) -> Option<Vec<u8>> {
     let mut name = std::fs::read(format!("/proc/{pid}/comm")).ok()?;

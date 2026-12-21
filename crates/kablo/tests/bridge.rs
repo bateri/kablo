@@ -599,10 +599,16 @@ impl Tty {
         argv.extend(args.iter().map(|a| a.as_bytes().to_vec()));
         let mut request = NewSession::default();
         request.argv = argv;
-        request.env = vec![(
-            b"KABLO_DIR".to_vec(),
-            env.dir.as_os_str().as_encoded_bytes().to_vec(),
-        )];
+        request.env = vec![
+            (
+                b"KABLO_DIR".to_vec(),
+                env.dir.as_os_str().as_encoded_bytes().to_vec(),
+            ),
+            (
+                b"HOME".to_vec(),
+                env.home.as_os_str().as_encoded_bytes().to_vec(),
+            ),
+        ];
         let child = kablo::pty::spawn(&pty.slave, &request).unwrap();
         Tty {
             master: pty.master,

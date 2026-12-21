@@ -292,6 +292,26 @@ impl Marks {
         marks.into_iter().map(|mark| &*mark.payload).collect()
     }
 
+    /// The OSC 133 marks kept, oldest first.
+    pub(crate) fn prompts(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
+        self.prompts.iter().map(|mark| &*mark.payload)
+    }
+
+    /// The last OSC 7 of each host, newest first: the URL as the shell said it.
+    pub(crate) fn directories(&self) -> Vec<&[u8]> {
+        let mut marks: Vec<&Mark> = self
+            .last
+            .iter()
+            .filter(|(kind, _)| matches!(kind, Kind::Directory(_)))
+            .map(|(_, mark)| mark)
+            .collect();
+        marks.sort_by_key(|mark| std::cmp::Reverse(mark.at));
+        marks
+            .into_iter()
+            .filter_map(|mark| mark.payload.get(DIRECTORY.len() + 1..))
+            .collect()
+    }
+
     /// The line the person is typing, when it is the newest thing the shell said: the state of a
     /// prompt, which an older mark of the kind is not.
     pub(crate) fn typing(&self) -> Option<&[u8]> {

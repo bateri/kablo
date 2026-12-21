@@ -84,8 +84,7 @@ impl Stage {
     /// A stage with no bateri app connected.
     pub fn new() -> Stage {
         let env = Env::new();
-        let home = env.dir.join("home");
-        std::fs::create_dir(&home).unwrap();
+        let home = env.home.clone();
         Stage {
             env,
             home,

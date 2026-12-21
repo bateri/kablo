@@ -70,6 +70,8 @@ pub mod kind {
     /// `watch`: ask to be told of every change in what the terminal is doing, and
     /// of the program's end, from a connection that is not attached.
     pub const WATCH: u8 = 0x14;
+    /// `keep`: keep the session on disk, to be started again as said here.
+    pub const KEEP: u8 = 0x15;
     /// `attached`: the answer to `attach`.
     pub const ATTACHED: u8 = 0x81;
     /// `output`: bytes from the program.
@@ -113,6 +115,7 @@ pub fn kind_name(kind: u8) -> &'static str {
         kind::INPUT => "input",
         kind::LIST => "list",
         kind::NEW => "new",
+        kind::KEEP => "keep",
         kind::PING => "ping",
         kind::FEATURES => "features",
         kind::ASK => "ask",
@@ -2087,7 +2090,20 @@ pub enum Message {
     /// scrollback. Nothing is said when it was done; from a connection that is
     /// not attached it is an `error` (`NOT_ATTACHED`). A server from before this
     /// message skips it.
-    Forget,
+    /// What the server keeps of the session on disk ([`Message::Keep`]) is written
+    /// again empty at once, unless `memory_only` says that only what is in memory goes.
+    Forget {
+        /// Only what is kept in memory is forgotten; what is on disk stays. An appended
+        /// flag byte: a server from before it forgets as before.
+        memory_only: bool,
+    },
+    /// Client to server: keep the session on disk, to be started again after the
+    /// computer restarts. `request` is how it is to be started then: the command, the
+    /// variables to add to the server's environment, the size and the history. The
+    /// server keeps the last one said and takes the directory from the session, not
+    /// from the request. A session no `keep` named writes nothing to disk. Nothing is
+    /// said when it was done. A server from before this message skips it.
+    Keep(NewSession),
     /// Client to server, from an attached client: drop the input the program has
     /// not read. Whatever was typed to the terminal (`Input`, `Write`, the
     /// terminal's own answers to the program's questions) and is still waiting for
@@ -2235,7 +2251,8 @@ impl Message {
             Message::Wait => kind::WAIT,
             Message::Watch => kind::WATCH,
             Message::Label(_) => kind::LABEL,
-            Message::Forget => kind::FORGET,
+            Message::Forget { .. } => kind::FORGET,
+            Message::Keep(_) => kind::KEEP,
             Message::DropInput => kind::DROP_INPUT,
             Message::Attached { .. } => kind::ATTACHED,
             Message::Output { .. } => kind::OUTPUT,
@@ -2262,9 +2279,10 @@ impl Message {
             | Message::Features
             | Message::Wait
             | Message::Watch
-            | Message::Forget
+            | Message::Forget { memory_only: false }
             | Message::DropInput
             | Message::Ask => Vec::new(),
+            Message::Forget { memory_only: true } => vec![1],
             Message::Write(strokes) => strokes_to_block(strokes),
             Message::Read(capture) => capture.to_block(),
             Message::Label(label) => {
@@ -2298,7 +2316,7 @@ impl Message {
                 path.clone()
             }
             Message::Input(bytes) | Message::Ping(bytes) | Message::Pong(bytes) => bytes.clone(),
-            Message::New(new) => new.encode()?,
+            Message::New(new) | Message::Keep(new) => new.encode()?,
             Message::Attached {
                 offset,
                 truncated,
@@ -2421,7 +2439,10 @@ impl Message {
             kind::READ => Message::Read(Capture::from_block(payload)?),
             kind::WAIT => Message::Wait,
             kind::WATCH => Message::Watch,
-            kind::FORGET => Message::Forget,
+            kind::FORGET => Message::Forget {
+                memory_only: !payload.is_empty() && f.u8()? & 1 != 0,
+            },
+            kind::KEEP => Message::Keep(NewSession::decode(payload)?),
             kind::DROP_INPUT => Message::DropInput,
             kind::LABEL => {
                 let label = tlv::read_text(payload, "label")?;

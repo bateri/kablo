@@ -86,6 +86,9 @@ static SERIAL: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Env {
     pub dir: PathBuf,
+    /// The home directory every `kablo` of this test runs with, so that what kablo keeps
+    /// about a terminal never lands in the real one.
+    pub home: PathBuf,
     tag: String,
     sessions: Vec<String>,
     /// Sessions whose names other tests use too (`p4`, which a command takes for a terminal): ended
@@ -108,8 +111,11 @@ impl Env {
             !dir.to_string_lossy().starts_with("/tmp/kablo-"),
             "a test must never use the real socket directory"
         );
+        let home = dir.join("home");
+        std::fs::create_dir(&home).unwrap();
         Env {
             dir,
+            home,
             tag,
             sessions: Vec::new(),
             named_alike: Vec::new(),
@@ -123,10 +129,13 @@ impl Env {
         self.vars.push((name.to_owned(), value.to_owned()));
     }
 
-    /// A `kablo` command in this test's directory.
+    /// A `kablo` command in this test's directory, with this test's home. Terminals are
+    /// kept under the home, and a debug build keeps nothing for a socket directory of its
+    /// own in the real one: a `kablo` started without both sees no record at all.
     pub fn kablo(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_kablo"));
         command.env("KABLO_DIR", &self.dir);
+        command.env("HOME", &self.home);
         command.envs(self.vars.iter().map(|(n, v)| (n, v)));
         command
     }

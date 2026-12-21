@@ -9,6 +9,22 @@
 /// bateri's directory, relative to the home: `~/.local/share/bateri`.
 pub const DIR: &str = ".local/share/bateri";
 
+/// What kablo keeps of the terminals to start them again, a directory per terminal, in [`DIR`].
+pub const KEPT: &str = "kept";
+
+/// The link a shell integrated with bateri puts on the cells of a block's prompt and command,
+/// before the block's number (the number its OSC 133 marks give as `bt_block=`).
+pub const BLOCK_ANCHOR: &str = "bateri://block/";
+
+/// [`BLOCK_ANCHOR`] of the shell on a server, before the three numbers its marks give as
+/// `bt_remote=`.
+pub const REMOTE_BLOCK_ANCHOR: &str = "bateri://rblock/";
+
+/// The link a block that has finished is kept with, before `<k>.<role>`: `k` keeps two blocks
+/// apart and the role is `success` or `error`. A new shell numbers its blocks from one, so a
+/// block that comes back from disk cannot keep the link it had.
+pub const SAVED_ANCHOR: &str = "bateri://sblock/";
+
 /// The counter that gives the terminals their numbers, in [`DIR`].
 pub const COUNTER: &str = "next";
 

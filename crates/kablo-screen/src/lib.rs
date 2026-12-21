@@ -74,6 +74,7 @@
 //! pictures) get no answer.
 
 mod image;
+mod keep;
 mod kept;
 mod keys;
 mod marks;
@@ -93,6 +94,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{ClearMode, Handler, Processor, Timeout};
 
+pub use keep::Keeper;
 pub use keys::{Key, Modes, Mods};
 pub use status::{Notice, Status};
 
@@ -386,6 +388,36 @@ impl Screen {
     /// bytes made them; see [`Key::encode`].
     pub fn modes(&self) -> Modes {
         Modes::of(*self.term.mode())
+    }
+
+    /// The primary screen and its history as they are kept on disk: logical lines of VT
+    /// bytes, in the order a terminal of any width is fed them. While the shell waits for input
+    /// they stop before its prompt, and the alternate screen is never in them (the header of
+    /// `keep`). `keeper` is what one look leaves to the next.
+    ///
+    /// Only reads: neither the screen nor [`Screen::image`] is any different afterwards.
+    pub fn kept_lines(&self, keeper: &mut Keeper) -> Vec<Vec<u8>> {
+        let marks = self.tail.marks();
+        keeper.learn(marks.prompts());
+        let grid = self
+            .term
+            .hidden_primary_grid()
+            .unwrap_or_else(|| self.term.grid());
+        let end = keep::end_of(grid, &keep::cut(marks.prompts()));
+        // A forget that waits for the primary screen has already forgotten the history.
+        let top = if self.forgetting {
+            0
+        } else {
+            grid.topmost_line().0
+        };
+        let full = !self.forgetting && self.history > 0 && grid.history_size() >= self.history;
+        keep::lines(grid, top, end, full, keeper)
+    }
+
+    /// The directories the shell said it is in (OSC 7), one URL for each host, newest first.
+    pub fn directories(&self) -> Vec<Vec<u8>> {
+        let marks = self.tail.marks().directories();
+        marks.into_iter().map(<[u8]>::to_vec).collect()
     }
 
     /// The screen as VT bytes: a terminal of this size, fed the image and then the bytes

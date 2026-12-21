@@ -1,0 +1,10 @@
+# keep "work": the terminal is kept on disk, to be started again as this says
+15                                  # kind 0x15: keep
+00                                  # channel 0: terminal session
+04                                  # session id length 4
+00 00 00 39                         # payload length 57
+77 6f 72 6b                         # session id "work"
+00 01 00 00 00 08 2f 62 69 6e 2f 7a 73 68  # argv: "/bin/zsh"
+00 01 00 00 00 02 2d 6c  # argv: "-l"
+00 02 00 00 00 13 54 45 52 4d 3d 78 74 65 72 6d 2d 32 35 36 63 6f 6c 6f 72  # env: TERM=xterm-256color
+00 06 00 00 00 04 00 00 27 10  # history: 10000 rows

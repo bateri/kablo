@@ -1,0 +1,770 @@
+//! What kablo keeps on disk of a terminal that a `keep` named, so that it can be started again
+//! after the computer restarts: `~/.local/share/bateri/kept/<id>/`, with `request` (how it is
+//! to be started, its directory included) and `screen` (what its primary screen and history
+//! showed, `kablo_screen::Screen::kept_lines`).
+//!
+//! `screen` is a header and records, each saying `drop so many lines at the front, so many at
+//! the back, add these`, closed by a checksum. A record is appended when the screen changed;
+//! one that was cut short is ignored with whatever follows it, and the file is written anew
+//! (under another name, then renamed) when the dead bytes pass the live ones. Both files start
+//! with their version: one a later kablo wrote is left as it is.
+//!
+//! Only the person and the program end a record (`Terminate`, the program's own exit). No
+//! failure does: not a signal, not a warden or a relay that dies, not a lost connection.
+
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use kablo_proto::SessionId;
+use kablo_proto::v1::{Message, NewSession, Packet, read_packet};
+use kablo_screen::Keeper;
+
+use crate::sockdir;
+use crate::sys;
+
+/// The most bytes of lines one terminal's `screen` keeps.
+pub const SCREEN_LIMIT: usize = 8 * 1024 * 1024;
+
+/// The bytes all terminals' screens aim to stay under together; a writer that finds them over
+/// cuts its own to an equal share.
+pub const TOTAL_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// A record nothing wrote for this long, of a terminal that is not running, is removed when a
+/// bridge starts.
+pub const STALE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How long after output the screen is written: once, however much follows.
+pub(crate) const WRITE_AFTER: Duration = Duration::from_secs(10);
+
+/// The variable a test sets to make [`WRITE_AFTER`] shorter.
+const WRITE_AFTER_VAR: &str = "KABLO_TEST_KEPT_AFTER_MS";
+
+/// How long after the program ended its record goes. A shutdown ends the shell and the relay
+/// in no set order; a relay that is told to stop inside this wait keeps the record.
+pub const FORGET_AFTER: Duration = Duration::from_secs(2);
+
+const REQUEST: &str = "request";
+const SCREEN: &str = "screen";
+const REQUEST_MAGIC: [u8; 4] = *b"KBKR";
+const SCREEN_MAGIC: [u8; 4] = *b"KBKS";
+const VERSION: u8 = 1;
+/// The magic and the version.
+const HEADER: usize = 5;
+/// A record's length before it and its checksum after.
+const FRAME: usize = 4 + 8;
+/// The size, the two drops and the count of a record.
+const RECORD_HEAD: usize = 2 + 2 + 4 + 4 + 4;
+/// A screen file below this is not worth writing anew for its dead bytes.
+const REWRITE_FLOOR: u64 = 64 * 1024;
+
+/// Why a file that is there says nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unreadable {
+    /// A later kablo wrote it: it is not to be written over.
+    Newer,
+    /// Not such a file, or cut before anything whole.
+    Broken,
+}
+
+/// How a kept terminal is to be started again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    /// The socket directory the terminal lives in: two of them share a home, and a number of
+    /// one says nothing in the other.
+    pub sockets: PathBuf,
+    /// The process of the shell it was said of: a terminal that later takes the same number is
+    /// another one.
+    pub pid: u32,
+    /// The request, its directory the one the shell was last seen in.
+    pub request: NewSession,
+}
+
+/// A kept screen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    /// The size the screen was when it was last written.
+    pub columns: u16,
+    /// The size the screen was when it was last written.
+    pub rows: u16,
+    /// The logical lines, oldest first, each as its own VT bytes.
+    pub lines: Vec<Vec<u8>>,
+}
+
+/// The kept terminals of this user.
+#[derive(Clone, Debug)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    /// The store under the home directory; `None` when there is no home to keep it in.
+    pub fn open() -> Option<Store> {
+        // This library's own unit tests run with the person's home and never look there.
+        if cfg!(test) {
+            return None;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        if !home.is_absolute() {
+            return None;
+        }
+        // A debug build told of a socket directory of its own, with the person's real home, is
+        // a test or a trial that did not set the home apart: it sees no record, so that it can
+        // neither write over nor remove what is kept of the person's terminals.
+        if cfg!(debug_assertions)
+            && std::env::var_os(sockdir::ENV_DIR).is_some_and(|dir| !dir.is_empty())
+            && is_real_home(&home)
+        {
+            return None;
+        }
+        Some(Store::at(
+            home.join(kablo_bateri::paths::DIR)
+                .join(kablo_bateri::paths::KEPT),
+        ))
+    }
+
+    /// The store whose root is `root`.
+    pub fn at(root: PathBuf) -> Store {
+        Store { root }
+    }
+
+    /// The directory of terminal `id`; `None` for a name that would not stay under the root.
+    pub fn dir(&self, id: &SessionId) -> Option<PathBuf> {
+        let id = id.to_string();
+        (!id.starts_with('.')).then(|| self.root.join(id))
+    }
+
+    /// The terminals something is kept of.
+    pub fn ids(&self) -> Vec<SessionId> {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| SessionId::new(entry.file_name().to_str()?).ok())
+            .filter(|id| !id.to_string().starts_with('.'))
+            .collect()
+    }
+
+    /// The record of how terminal `id` is to be started; `Ok(None)` when there is none.
+    pub fn request(&self, id: &SessionId) -> Result<Option<Record>, Unreadable> {
+        let Some(bytes) = self.read(id, REQUEST)? else {
+            return Ok(None);
+        };
+        let body = header(&bytes, REQUEST_MAGIC)?;
+        decode_record(id, body).map(Some).ok_or(Unreadable::Broken)
+    }
+
+    /// Writes the record of how terminal `id` is to be started; one a later kablo wrote stays.
+    pub fn put_request(&self, id: &SessionId, record: &Record) -> io::Result<()> {
+        if self.request(id) == Err(Unreadable::Newer) {
+            return Err(newer());
+        }
+        let mut bytes = REQUEST_MAGIC.to_vec();
+        bytes.push(VERSION);
+        bytes.extend_from_slice(&record.pid.to_le_bytes());
+        let sockets = record.sockets.as_os_str().as_encoded_bytes();
+        bytes.extend_from_slice(&length(sockets.len()).to_le_bytes());
+        bytes.extend_from_slice(sockets);
+        // The request in the form it has on the wire, which every later kablo reads.
+        Packet::about(id.clone(), Message::Keep(record.request.clone()))
+            .encode(&mut bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        let dir = self.ensure(id)?;
+        write_whole(&dir, REQUEST, &bytes)
+    }
+
+    /// The kept screen of terminal `id`; `Ok(None)` when there is none.
+    pub fn screen(&self, id: &SessionId) -> Result<Option<Kept>, Unreadable> {
+        let Some(bytes) = self.read(id, SCREEN)? else {
+            return Ok(None);
+        };
+        let mut body = header(&bytes, SCREEN_MAGIC)?;
+        let mut kept = Kept::default();
+        while let Some((record, rest)) = next_record(body) {
+            if apply(&mut kept, record).is_none() {
+                break;
+            }
+            body = rest;
+        }
+        Ok(Some(kept))
+    }
+
+    /// Removes what is kept of terminal `id`.
+    pub fn remove(&self, id: &SessionId) {
+        let Some(dir) = self.dir(id) else {
+            return;
+        };
+        // Only the files of a record are removed, by name, and what a writer that was stopped
+        // left under another name.
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.filter_map(Result::ok) {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name == REQUEST
+                    || name == SCREEN
+                    || name.starts_with(".request.")
+                    || name.starts_with(".screen.")
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// Removes the records of the terminals that are not running and that nothing wrote for
+    /// [`STALE`].
+    pub fn sweep(&self, now: SystemTime) {
+        for id in self.ids() {
+            // The age first: a terminal that runs is asked nothing before its record is old.
+            if !self.written(&id).is_some_and(|at| is_stale(at, now)) {
+                continue;
+            }
+            let sockets = match self.request(&id) {
+                Ok(Some(record)) => Some(record.sockets),
+                Err(Unreadable::Newer) => continue,
+                Ok(None) | Err(Unreadable::Broken) => None,
+            };
+            // A terminal that runs keeps its record however old it is.
+            let answers = sockets.is_some_and(|sockets| {
+                UnixStream::connect(sockdir::socket_path(&sockets, &id)).is_ok()
+            });
+            if !answers {
+                self.remove(&id);
+            }
+        }
+    }
+
+    /// When the files of terminal `id` were last written, or the directory itself when it has
+    /// none.
+    fn written(&self, id: &SessionId) -> Option<SystemTime> {
+        let dir = self.dir(id)?;
+        let modified = |path: PathBuf| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        [modified(dir.join(REQUEST)), modified(dir.join(SCREEN))]
+            .into_iter()
+            .flatten()
+            .max()
+            .or_else(|| modified(dir))
+    }
+
+    /// The bytes all screens but `id`'s take, and how many of them there are.
+    fn others(&self, id: &SessionId) -> (u64, u64) {
+        let mut total = 0;
+        let mut count = 0;
+        for other in self.ids().iter().filter(|other| *other != id) {
+            let size = self
+                .dir(other)
+                .and_then(|dir| std::fs::metadata(dir.join(SCREEN)).ok())
+                .map(|metadata| metadata.len());
+            if let Some(size) = size {
+                total += size;
+                count += 1;
+            }
+        }
+        (total, count)
+    }
+
+    fn read(&self, id: &SessionId, name: &str) -> Result<Option<Vec<u8>>, Unreadable> {
+        let Some(dir) = self.dir(id) else {
+            return Ok(None);
+        };
+        match std::fs::read(dir.join(name)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(Unreadable::Broken),
+        }
+    }
+
+    /// The directory of terminal `id`, made if it is not there, open to this user alone.
+    fn ensure(&self, id: &SessionId) -> io::Result<PathBuf> {
+        let dir = self
+            .dir(id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a terminal's name"))?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        for dir in [&self.root, &dir] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(dir)
+    }
+}
+
+/// Whether `home` is the home the passwd database gives this user.
+fn is_real_home(home: &Path) -> bool {
+    use std::os::unix::ffi::OsStringExt;
+    let Some(entry) = sys::passwd() else {
+        return false;
+    };
+    let real = PathBuf::from(std::ffi::OsString::from_vec(entry.home));
+    let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    canonical(home) == canonical(&real)
+}
+
+fn is_stale(at: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(at).is_ok_and(|age| age >= STALE)
+}
+
+fn newer() -> io::Error {
+    io::Error::other("a later kablo wrote this record")
+}
+
+/// What follows the header of a file of this kind.
+fn header(bytes: &[u8], magic: [u8; 4]) -> Result<&[u8], Unreadable> {
+    let (head, body) = bytes.split_at_checked(HEADER).ok_or(Unreadable::Broken)?;
+    match head {
+        [a, b, c, d, version] if [*a, *b, *c, *d] == magic => match *version {
+            VERSION => Ok(body),
+            later if later > VERSION => Err(Unreadable::Newer),
+            _ => Err(Unreadable::Broken),
+        },
+        _ => Err(Unreadable::Broken),
+    }
+}
+
+fn decode_record(id: &SessionId, body: &[u8]) -> Option<Record> {
+    use std::os::unix::ffi::OsStringExt;
+    let (pid, body) = take_u32(body)?;
+    let (len, body) = take_u32(body)?;
+    let (sockets, mut body) = body.split_at_checked(usize::try_from(len).ok()?)?;
+    let packet = read_packet(&mut body).ok()??;
+    if packet.session.as_ref() != Some(id) {
+        return None;
+    }
+    let Message::Keep(request) = packet.message else {
+        return None;
+    };
+    Some(Record {
+        sockets: PathBuf::from(std::ffi::OsString::from_vec(sockets.to_vec())),
+        pid,
+        request,
+    })
+}
+
+fn take_u32(bytes: &[u8]) -> Option<(u32, &[u8])> {
+    let (head, rest) = bytes.split_first_chunk::<4>()?;
+    Some((u32::from_le_bytes(*head), rest))
+}
+
+fn take_u16(bytes: &[u8]) -> Option<(u16, &[u8])> {
+    let (head, rest) = bytes.split_first_chunk::<2>()?;
+    Some((u16::from_le_bytes(*head), rest))
+}
+
+/// The body of the first record of `bytes` when it is whole, and what follows it.
+fn next_record(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = take_u32(bytes)?;
+    let (body, rest) = rest.split_at_checked(usize::try_from(len).ok()?)?;
+    let (sum, rest) = rest.split_first_chunk::<8>()?;
+    (u64::from_le_bytes(*sum) == checksum(body)).then_some((body, rest))
+}
+
+/// Applies a record's body; `None` when it does not fit what is there.
+fn apply(kept: &mut Kept, body: &[u8]) -> Option<()> {
+    let (columns, body) = take_u16(body)?;
+    let (rows, body) = take_u16(body)?;
+    let (front, body) = take_u32(body)?;
+    let (back, body) = take_u32(body)?;
+    let (count, mut body) = take_u32(body)?;
+    let front = usize::try_from(front).ok()?;
+    let back = usize::try_from(back).ok()?;
+    let left = kept.lines.len().checked_sub(front.checked_add(back)?)?;
+    let mut added = Vec::new();
+    for _ in 0..count {
+        let (len, rest) = take_u32(body)?;
+        let (line, rest) = rest.split_at_checked(usize::try_from(len).ok()?)?;
+        added.push(line.to_vec());
+        body = rest;
+    }
+    kept.lines.drain(..front);
+    kept.lines.truncate(left);
+    kept.lines.append(&mut added);
+    kept.columns = columns;
+    kept.rows = rows;
+    Some(())
+}
+
+/// FNV-1a, 64 bits: a line's mark and a record's sum.
+fn checksum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum, &byte| {
+        (sum ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn length(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+/// A framed record.
+fn record(size: (u16, u16), front: usize, back: usize, lines: &[Vec<u8>]) -> Vec<u8> {
+    let body_len = RECORD_HEAD + lines.iter().map(|line| 4 + line.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(body_len + FRAME);
+    out.extend_from_slice(&length(body_len).to_le_bytes());
+    out.extend_from_slice(&size.0.to_le_bytes());
+    out.extend_from_slice(&size.1.to_le_bytes());
+    out.extend_from_slice(&length(front).to_le_bytes());
+    out.extend_from_slice(&length(back).to_le_bytes());
+    out.extend_from_slice(&length(lines.len()).to_le_bytes());
+    for line in lines {
+        out.extend_from_slice(&length(line.len()).to_le_bytes());
+        out.extend_from_slice(line);
+    }
+    let sum = checksum(out.get(4..).unwrap_or_default());
+    out.extend_from_slice(&sum.to_le_bytes());
+    out
+}
+
+/// The `screen` file of `kept`, written whole.
+pub fn screen_bytes(kept: &Kept) -> Vec<u8> {
+    let mut bytes = SCREEN_MAGIC.to_vec();
+    bytes.push(VERSION);
+    bytes.extend_from_slice(&record((kept.columns, kept.rows), 0, 0, &kept.lines));
+    bytes
+}
+
+/// Writes `bytes` as `dir/name`: under another name first, on disk before it takes the place of
+/// what was there, so that a full disk or a power cut leaves the old file whole.
+fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let scratch = dir.join(format!(".{name}.{}", std::process::id()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&scratch)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_data()
+        })
+        .and_then(|()| std::fs::rename(&scratch, dir.join(name)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&scratch);
+    }
+    written
+}
+
+/// How many lines of `old` to drop at the front for the most of `new`'s first lines to be what
+/// is there, and how many those are (Z-function over `new`, a mark neither has, and `old`).
+fn overlap(old: &[u64], new: &[u64]) -> (usize, usize) {
+    let text: Vec<Option<u64>> = new
+        .iter()
+        .copied()
+        .map(Some)
+        .chain([None])
+        .chain(old.iter().copied().map(Some))
+        .collect();
+    let mut z = vec![0; text.len()];
+    let (mut from, mut to) = (0, 0);
+    for i in 1..text.len() {
+        let mut matched = if i < to {
+            z.get(i - from)
+                .map_or(0, |&known: &usize| known.min(to - i))
+        } else {
+            0
+        };
+        while i + matched < text.len() && text.get(matched) == text.get(i + matched) {
+            matched += 1;
+        }
+        if let Some(slot) = z.get_mut(i) {
+            *slot = matched;
+        }
+        if i + matched > to {
+            (from, to) = (i, i + matched);
+        }
+    }
+    let best = z
+        .iter()
+        .skip(new.len() + 1)
+        .enumerate()
+        .max_by(|(a, x), (b, y)| x.cmp(y).then(b.cmp(a)));
+    match best {
+        Some((front, &matched)) if matched > 0 => (front, matched),
+        _ => (0, 0),
+    }
+}
+
+/// Drops the oldest of `lines` until what they take in a record is at most `limit`.
+fn cap(lines: &mut Vec<Vec<u8>>, limit: usize) {
+    let mut total = 0;
+    let keep = lines
+        .iter()
+        .rev()
+        .take_while(|line| {
+            total += line.len() + 4;
+            total <= limit
+        })
+        .count();
+    lines.drain(..lines.len() - keep);
+}
+
+/// What is in the `screen` file of one terminal, as its writer knows it.
+#[derive(Debug)]
+struct OnDisk {
+    len: u64,
+    size: (u16, u16),
+    marks: Vec<u64>,
+}
+
+/// The writer of one terminal's `screen` file.
+#[derive(Debug, Default)]
+pub struct ScreenFile {
+    on_disk: Option<OnDisk>,
+}
+
+impl ScreenFile {
+    /// Makes the file of `id` say `lines` at `size`: what changed is appended, or the file is
+    /// written anew. The oldest lines go past the limits of one terminal and of all.
+    pub fn write(
+        &mut self,
+        store: &Store,
+        id: &SessionId,
+        size: (u16, u16),
+        mut lines: Vec<Vec<u8>>,
+    ) -> io::Result<()> {
+        cap(&mut lines, SCREEN_LIMIT);
+        let (others, count) = store.others(id);
+        let live: u64 = lines.iter().map(|line| line.len() as u64 + 4).sum();
+        if others + live > TOTAL_LIMIT {
+            let share = TOTAL_LIMIT / (count + 1);
+            cap(&mut lines, usize::try_from(share).unwrap_or(SCREEN_LIMIT));
+        }
+        let marks: Vec<u64> = lines.iter().map(|line| checksum(line)).collect();
+        let Some(dir) = store.dir(id) else {
+            return Ok(());
+        };
+        let path = dir.join(SCREEN);
+        let there = std::fs::metadata(&path).ok().map(|metadata| metadata.len());
+        let known = self.on_disk.take().filter(|known| there == Some(known.len));
+        if let Some(known) = known {
+            if known.size == size && known.marks == marks {
+                self.on_disk = Some(known);
+                return Ok(());
+            }
+            let (front, same) = overlap(&known.marks, &marks);
+            let back = known.marks.len() - front - same;
+            let added = lines.get(same..).unwrap_or_default();
+            let bytes = record(size, front, back, added);
+            let len = known.len + bytes.len() as u64;
+            let live: u64 = lines.iter().map(|line| line.len() as u64 + 4).sum();
+            if len <= REWRITE_FLOOR.max(2 * live) {
+                let mut file = std::fs::OpenOptions::new().append(true).open(&path)?;
+                if let Err(error) = file.write_all(&bytes) {
+                    // What got written of a record would hide every later one.
+                    let _ = file.set_len(known.len);
+                    return Err(error);
+                }
+                self.on_disk = Some(OnDisk { len, size, marks });
+                return Ok(());
+            }
+        }
+        if matches!(store.screen(id), Err(Unreadable::Newer)) {
+            return Err(newer());
+        }
+        let bytes = screen_bytes(&Kept {
+            columns: size.0,
+            rows: size.1,
+            lines,
+        });
+        let dir = store.ensure(id)?;
+        write_whole(&dir, SCREEN, &bytes)?;
+        self.on_disk = Some(OnDisk {
+            len: bytes.len() as u64,
+            size,
+            marks,
+        });
+        Ok(())
+    }
+
+    /// Writes the file of `id` anew with nothing in it: the person forgot the past.
+    pub fn forget(&mut self, store: &Store, id: &SessionId, size: (u16, u16)) -> io::Result<()> {
+        self.on_disk = None;
+        self.write(store, id, size, Vec::new())
+    }
+}
+
+/// The directory on this machine that the newest of the shell's OSC 7 URLs names (`host` is
+/// this machine's name).
+pub(crate) fn directory_said(urls: &[Vec<u8>], host: &[u8]) -> Option<Vec<u8>> {
+    urls.iter().find_map(|url| {
+        let rest = url.strip_prefix(b"file://")?;
+        let slash = rest.iter().position(|&byte| byte == b'/')?;
+        let (named, path) = rest.split_at_checked(slash)?;
+        let here = named.is_empty()
+            || named.eq_ignore_ascii_case(b"localhost")
+            || named.eq_ignore_ascii_case(host);
+        here.then(|| percent_decoded(path))
+    })
+}
+
+fn percent_decoded(path: &[u8]) -> Vec<u8> {
+    let hex = |byte: u8| char::from(byte).to_digit(16);
+    let mut out = Vec::with_capacity(path.len());
+    let mut rest = path;
+    while let Some((&byte, after)) = rest.split_first() {
+        if byte == b'%'
+            && let Some((&[high, low], after)) = after.split_first_chunk::<2>()
+            && let (Some(high), Some(low)) = (hex(high), hex(low))
+        {
+            out.push((high * 16 + low) as u8);
+            rest = after;
+            continue;
+        }
+        out.push(byte);
+        rest = after;
+    }
+    out
+}
+
+/// What a relay keeps of its terminal once a `keep` named it, and when it writes it.
+#[derive(Debug)]
+pub(crate) struct Keeping {
+    store: Store,
+    id: SessionId,
+    record: Record,
+    file: ScreenFile,
+    keeper: Keeper,
+    /// The screen is to be written then.
+    due: Option<Instant>,
+    /// The program ended: the record goes then.
+    gone_at: Option<Instant>,
+    after: Duration,
+}
+
+impl Keeping {
+    pub(crate) fn new(store: Store, id: SessionId, record: Record) -> Keeping {
+        Keeping {
+            store,
+            id,
+            record,
+            file: ScreenFile::default(),
+            keeper: Keeper::default(),
+            due: None,
+            gone_at: None,
+            after: std::env::var(WRITE_AFTER_VAR)
+                .ok()
+                .and_then(|millis| millis.parse().ok())
+                .map_or(WRITE_AFTER, Duration::from_millis),
+        }
+    }
+
+    /// The terminal of `id` in `sockets` was said to be kept while its shell was `pid`, and
+    /// this relay comes to it after another: it keeps it on.
+    pub(crate) fn resume(id: &SessionId, sockets: &Path, pid: u32) -> Option<Keeping> {
+        let store = Store::open()?;
+        let record = store.request(id).ok()??;
+        (record.sockets == sockets && record.pid == pid)
+            .then(|| Keeping::new(store, id.clone(), record))
+    }
+
+    /// A `keep`: `request` is how the terminal of `id` in `sockets`, whose shell is `pid`, is
+    /// to be started again. `directory` is where the shell is, when that can be told. A record
+    /// already being written goes on with the new request.
+    pub(crate) fn say(
+        this: &mut Option<Keeping>,
+        id: &SessionId,
+        sockets: &Path,
+        pid: u32,
+        mut request: NewSession,
+        directory: Option<Vec<u8>>,
+    ) -> io::Result<()> {
+        let keeping = match this.take() {
+            Some(keeping) => this.insert(keeping),
+            None => {
+                let Some(store) = Store::open() else {
+                    return Ok(());
+                };
+                let known = store.request(id).ok().flatten();
+                let record = Record {
+                    sockets: sockets.to_owned(),
+                    pid,
+                    request: known.map(|record| record.request).unwrap_or_default(),
+                };
+                this.insert(Keeping::new(store, id.clone(), record))
+            }
+        };
+        // The directory is kablo's to know: what the request names is not taken.
+        request.cwd = directory.or_else(|| keeping.record.request.cwd.take());
+        keeping.record = Record {
+            sockets: sockets.to_owned(),
+            pid,
+            request,
+        };
+        keeping.store.put_request(&keeping.id, &keeping.record)
+    }
+
+    /// Output arrived: write once, a while from now.
+    pub(crate) fn arm(&mut self, now: Instant) {
+        if self.gone_at.is_none() {
+            self.due.get_or_insert(now + self.after);
+        }
+    }
+
+    /// The program ended.
+    pub(crate) fn ended(&mut self, now: Instant) {
+        self.due = None;
+        self.gone_at.get_or_insert(now + FORGET_AFTER);
+    }
+
+    /// Whether the program ended and its record is still to go.
+    pub(crate) fn is_ending(&self) -> bool {
+        self.gone_at.is_some()
+    }
+
+    /// How long a `poll` may wait at `now`: for ever unless something is due.
+    pub(crate) fn timeout(&self, now: Instant) -> Option<Duration> {
+        [self.due, self.gone_at]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|at| at.saturating_duration_since(now))
+    }
+
+    /// Whether the screen is due to be written at `now`; due once.
+    pub(crate) fn fire(&mut self, now: Instant) -> bool {
+        if self.due.is_some_and(|due| due <= now) {
+            self.due = None;
+            return true;
+        }
+        false
+    }
+
+    /// Whether the program ended long enough ago for its record to go.
+    pub(crate) fn is_gone(&self, now: Instant) -> bool {
+        self.gone_at.is_some_and(|at| at <= now)
+    }
+
+    /// Removes the record.
+    pub(crate) fn remove(self) {
+        self.store.remove(&self.id);
+    }
+
+    /// Writes `screen` as it is now, and the record if the shell moved to another directory.
+    /// A terminal that ended is not written any more. A write that fails leaves what was
+    /// there; the next one tries again.
+    pub(crate) fn write(&mut self, screen: &kablo_screen::Screen, directory: Option<Vec<u8>>) {
+        self.due = None;
+        if self.gone_at.is_some() {
+            return;
+        }
+        if let Some(directory) = directory
+            && self.record.request.cwd.as_ref() != Some(&directory)
+        {
+            self.record.request.cwd = Some(directory);
+            let _ = self.store.put_request(&self.id, &self.record);
+        }
+        let lines = screen.kept_lines(&mut self.keeper);
+        let _ = self.file.write(&self.store, &self.id, screen.size(), lines);
+    }
+
+    /// The person forgot the past: the file says nothing at once.
+    pub(crate) fn forget(&mut self, size: (u16, u16)) {
+        let _ = self.file.forget(&self.store, &self.id, size);
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -126,9 +126,10 @@ messages of channel 0, and the messages of channel 1 follow it.
 | 0x0f | `read` | yes | TLV block, below (empty: the rows on screen) |
 | 0x10 | `wait` | yes | (empty) |
 | 0x11 | `label` | yes | UTF-8 text of 0 to 64 bytes (empty clears) |
-| 0x12 | `forget` | yes | (empty) |
+| 0x12 | `forget` | yes | (empty), or `flags: u8` (bit 0: memory only) |
 | 0x13 | `drop_input` | yes | (empty) |
 | 0x14 | `watch` | yes | (empty) |
+| 0x15 | `keep` | yes | TLV block, as `new` |
 | 0x81 | `attached` | yes | `offset: u64, flags: u8` (bit 0: truncated), then optionally `answered: u64` |
 | 0x82 | `output` | yes | `offset: u64`, then the bytes |
 | 0x83 | `ended` | yes | `kind: u8` (0 exit code, 1 signal), `value: i32` |
@@ -509,7 +510,10 @@ that offset or from after it is not cut short. It is a request of a connection t
 is attached, as `input` is: from one that is not, it is an `error` (`NOT_ATTACHED`)
 and nothing is forgotten; nothing is said when it is done. A program that holds the
 alternate screen leaves the scrollback out of the server's reach, and the forget
-is carried out when it gives the screen back. A server that is replaced or
+is carried out when it gives the screen back. A terminal that is kept on disk
+(`keep`) has its kept screen emptied at once too, unless bit 0 of the flags says that
+only the server's memory is to be forgotten (a server from before the bit empties
+nothing on disk, having nothing there). A server that is replaced or
 restarted after a `forget` keeps the offset in its journal and forgets at it when it
 builds its screen again, from the ring if the ring still holds the bytes before it,
 so the screen that was on show at that moment comes back too; the forgotten
@@ -517,6 +521,22 @@ scrollback does not. A server or bridge from before this message skips it: nothi
 is forgotten and nothing says so (the bridge of `kablo attach` passes it on to the
 session like `input`, and one from before it, running while kablo was upgraded, skips
 it like the session behind it).
+
+**`keep`** asks the server to keep the terminal on disk, to be started again as the
+block says. The block is that of `new`, read the same way: the program and its
+arguments, the variables added to its environment, and how many lines of history it
+keeps. The directory it names is not taken: the server records the one the shell is in.
+Nothing is written for a terminal no `keep` has named. The record is in
+`~/.local/share/bateri/kept/<id>/`, readable by the user alone: the request, and the
+screen and history as text with their colours and links, never the alternate screen,
+pictures, the clipboard, the title, modes, or the line being typed at a waiting shell.
+The screen is written ten seconds after output, when the last client leaves and when the
+relay is told to stop. A `keep` for a terminal that is kept says how to start it anew.
+The record goes when the session is ended by `terminate` (at once) and when its program
+exits (two seconds later); it stays when the relay or the keeper dies. Records of
+terminals that do not run and were not written for thirty days are removed when a bridge
+starts. It is a request like `status`: nothing is said when it is done, and a server
+from before this message skips it.
 
 **`drop_input`** has no payload and asks the session to drop the input its program has
 not read: what was typed to the terminal (`input`, `write`, the server's own answers to
@@ -1264,6 +1284,9 @@ and the app. The program is the *sender*, the app is the bridge's *client*.
 - Anything else is a new version. The bytes of every message of every shipped
   version are kept as fixtures that a test reads and compares in both
   directions; a fixture is never edited.
+- What `keep` and the flag of `forget` added is of this kind: a new kind (0x15) and a
+  new byte of flags, with fixtures of their own. A server from before skips `keep`, and
+  a `forget` with the byte is an ordinary `forget` to it.
 - What `watch` and `activity` added is of this kind: a new kind (0x14) and new keys,
   with fixtures of their own. A reader from before skips both, so it reads every
   message it read and no more; a server from before skips `watch` and answers none, and
