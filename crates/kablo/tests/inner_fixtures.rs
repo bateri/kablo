@@ -16,7 +16,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use kablo::inner::{self, Adopt, Decoder, Exit, INNER, Renewal, ToRelay, ToWarden, Wire};
+use kablo::inner::{self, Adopt, Decoder, Exit, INNER, Renewal, ToRelay, ToWarden, Token, Wire};
 use kablo_proto::SessionId;
 use kablo_proto::hello::Reply;
 
@@ -55,6 +55,7 @@ fn to_relay() -> Vec<(&'static str, ToRelay)> {
                 exit: None,
                 warden_version: None,
                 wait_for_client: None,
+                token: None,
             }),
         ),
         (
@@ -65,6 +66,7 @@ fn to_relay() -> Vec<(&'static str, ToRelay)> {
                 exit: Some(Exit::Signal(15)),
                 warden_version: None,
                 wait_for_client: None,
+                token: None,
             }),
         ),
         (
@@ -75,6 +77,7 @@ fn to_relay() -> Vec<(&'static str, ToRelay)> {
                 exit: None,
                 warden_version: Some("0.1.0".into()),
                 wait_for_client: None,
+                token: None,
             }),
         ),
         (
@@ -85,6 +88,18 @@ fn to_relay() -> Vec<(&'static str, ToRelay)> {
                 exit: None,
                 warden_version: None,
                 wait_for_client: Some(1500),
+                token: None,
+            }),
+        ),
+        (
+            "adopt_token",
+            ToRelay::Adopt(Adopt {
+                id: work(),
+                child_pid: 4242,
+                exit: None,
+                warden_version: None,
+                wait_for_client: None,
+                token: Some(token()),
             }),
         ),
         ("go", ToRelay::Go),
@@ -134,6 +149,18 @@ fn renewal() -> Renewal {
         ever_ready: true,
         chunk: 65536,
         delivered: false,
+        token: None,
+    }
+}
+
+fn token() -> Token {
+    Token::from_bytes(b"0123456789abcdefghijABCDEFGHIJ-_klmnopqrstu").unwrap()
+}
+
+fn renewal_with_token() -> Renewal {
+    Renewal {
+        token: Some(token()),
+        ..renewal()
     }
 }
 
@@ -173,6 +200,19 @@ fn every_message_is_its_fixture_byte_for_byte() {
         check(name, &message);
     }
     check("renewal", &renewal());
+    check("renewal_token", &renewal_with_token());
+}
+
+#[test]
+fn the_resume_token_is_in_no_debug_form() {
+    let secret = "0123456789abcdefghij";
+    for shown in [
+        format!("{:?}", renewal_with_token()),
+        format!("{:?}", to_relay()),
+    ] {
+        assert!(shown.contains("Token(..)"), "{shown}");
+        assert!(!shown.contains(secret), "{shown}");
+    }
 }
 
 #[test]
@@ -181,7 +221,7 @@ fn the_directory_holds_exactly_the_fixtures_the_tests_name() {
         .iter()
         .map(|(n, _)| *n)
         .chain(to_warden().iter().map(|(n, _)| *n))
-        .chain(["hello", "reply", "renewal"])
+        .chain(["hello", "reply", "renewal", "renewal_token"])
         .map(str::to_owned)
         .collect();
     let on_disk: BTreeSet<String> = std::fs::read_dir(dir())
@@ -273,6 +313,7 @@ fn what_a_later_version_adds_is_ignored() {
             exit: None,
             warden_version: None,
             wait_for_client: None,
+            token: None,
         }))
     );
 }

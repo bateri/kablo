@@ -24,8 +24,7 @@ use kablo_proto::SessionId;
 use kablo_proto::v1::{Message, NewSession, Packet, State, Status, read_packet};
 use kablo_screen::{Change, Keeper};
 
-use crate::sockdir;
-use crate::sys;
+use crate::{resume, sockdir, sys};
 
 /// The most bytes of lines one terminal's `screen` keeps.
 pub const SCREEN_LIMIT: usize = 8 * 1024 * 1024;
@@ -50,6 +49,8 @@ pub const FORGET_AFTER: Duration = Duration::from_secs(2);
 
 const REQUEST: &str = "request";
 const SCREEN: &str = "screen";
+/// The program resume record (`resume::Record`), when the terminal's program reported one.
+const RESUME: &str = "resume";
 const REQUEST_MAGIC: [u8; 4] = *b"KBKR";
 const SCREEN_MAGIC: [u8; 4] = *b"KBKS";
 const VERSION: u8 = 1;
@@ -100,7 +101,7 @@ pub struct Kept {
 
 /// What a kept terminal that does not run is told as: no process, and what was last known of
 /// it.
-pub(crate) fn asleep(id: SessionId, record: &Record) -> Status {
+fn asleep(id: SessionId, record: &Record) -> Status {
     let mut status = Status::new(id);
     status.state = State::SLEEPING;
     status.cwd = record.request.cwd.clone();
@@ -231,6 +232,14 @@ impl Store {
         Ok(self.request(id)?.filter(|record| record.sockets == sockets))
     }
 
+    /// What is told of the terminal `id` that sleeps, kept as `record` says.
+    pub(crate) fn status_of_sleeping(&self, id: SessionId, record: &Record) -> Status {
+        let resume = self.resume_record(&id).ok().flatten();
+        let mut status = asleep(id, record);
+        status.resume = resume.map(|resume| resume.name);
+        status
+    }
+
     /// Takes the turn to start terminal `id` again or to remove what is kept of it: whoever
     /// else asks waits until the file is dropped. `NotFound` when nothing is kept of it.
     pub(crate) fn lock(&self, id: &SessionId) -> io::Result<File> {
@@ -252,7 +261,7 @@ impl Store {
                 let record = self.of(sockets, &id).ok()??;
                 UnixStream::connect(sockdir::socket_path(sockets, &id))
                     .is_err()
-                    .then(|| asleep(id, &record))
+                    .then(|| self.status_of_sleeping(id, &record))
             })
             .collect()
     }
@@ -274,6 +283,43 @@ impl Store {
         asleep
     }
 
+    /// The resume record of terminal `id`; `Ok(None)` when there is none.
+    pub(crate) fn resume_record(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<resume::Record>, Unreadable> {
+        let Some(bytes) = self.read(id, RESUME)? else {
+            return Ok(None);
+        };
+        resume::Record::from_bytes(&bytes)
+            .map(Some)
+            .map_err(|newer| {
+                if newer {
+                    Unreadable::Newer
+                } else {
+                    Unreadable::Broken
+                }
+            })
+    }
+
+    /// Writes the resume record of terminal `id`, which is kept, or takes it away. One a
+    /// later kablo wrote stays.
+    fn put_resume(&self, id: &SessionId, record: Option<&resume::Record>) -> io::Result<()> {
+        if self.resume_record(id) == Err(Unreadable::Newer) {
+            return Err(newer());
+        }
+        let Some(dir) = self.dir(id) else {
+            return Ok(());
+        };
+        let Some(record) = record else {
+            return match std::fs::remove_file(dir.join(RESUME)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            };
+        };
+        write_whole(&self.ensure(id)?, RESUME, &record.to_bytes())
+    }
+
     /// Removes what is kept of terminal `id`.
     pub fn remove(&self, id: &SessionId) {
         let Some(dir) = self.dir(id) else {
@@ -287,8 +333,10 @@ impl Store {
                 let name = name.to_string_lossy();
                 if name == REQUEST
                     || name == SCREEN
+                    || name == RESUME
                     || name.starts_with(".request.")
                     || name.starts_with(".screen.")
+                    || name.starts_with(".resume.")
                 {
                     let _ = std::fs::remove_file(entry.path());
                 }
@@ -1116,6 +1164,21 @@ impl Keeping {
     /// Whether the program ended long enough ago for its record to go.
     pub(crate) fn is_gone(&self, now: Instant) -> bool {
         self.gone_at.is_some_and(|at| at <= now)
+    }
+
+    /// The resume record kept with the terminal.
+    pub(crate) fn resume_record(&self) -> Option<resume::Record> {
+        self.store.resume_record(&self.id).ok()?
+    }
+
+    /// Keeps `record` with the terminal, or takes away the one there, at once. A terminal
+    /// whose program ended is not written any more.
+    pub(crate) fn put_resume(&mut self, record: Option<&resume::Record>) {
+        if self.gone_at.is_some() {
+            return;
+        }
+        // A write that fails leaves what was there; the next report tries again.
+        let _ = self.store.put_resume(&self.id, record);
     }
 
     /// Removes the record.

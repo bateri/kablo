@@ -1047,6 +1047,8 @@ pub struct Status {
     /// What the terminal's stream says of the program that runs in it (see [`Activity`]);
     /// `None` from a relay from before the key.
     pub activity: Option<Activity>,
+    /// What [`TerminalState::resume`] says.
+    pub resume: Option<Vec<u8>>,
 }
 
 mod status_key {
@@ -1073,6 +1075,7 @@ mod status_key {
     /// Repeated: one entry per attached client, empty for one with no name.
     pub const CLIENT_NAME: u16 = 21;
     pub const ACTIVITY: u16 = 22;
+    pub const RESUME: u16 = 23;
 }
 
 impl Status {
@@ -1101,6 +1104,7 @@ impl Status {
             front_is_own: None,
             output_at: None,
             activity: None,
+            resume: None,
         }
     }
 
@@ -1165,6 +1169,9 @@ impl Status {
         }
         if let Some(activity) = &self.activity {
             w.put(status_key::ACTIVITY, &activity.to_block());
+        }
+        if let Some(resume) = &self.resume {
+            w.put(status_key::RESUME, resume);
         }
         w.finish()
     }
@@ -1232,6 +1239,7 @@ impl Status {
                         .push(ClientName::from_bytes(value, "status client name")?)
                 }
                 status_key::ACTIVITY => status.activity = Some(Activity::from_block(value)?),
+                status_key::RESUME => status.resume = Some(value.to_vec()),
                 _ => {}
             }
         }
@@ -1287,6 +1295,11 @@ pub struct TerminalState {
     /// Whether the program in the foreground is the session's own (as
     /// [`Status::front_is_own`]).
     pub front_is_own: Option<bool>,
+    /// The name of the program that comes back with the terminal after a restart, as it
+    /// reported it (`OSC 7577`) and kablo accepted it; only a terminal that is kept brings one
+    /// back. Never its command line. A client that shows it to a person removes control
+    /// characters first.
+    pub resume: Option<Vec<u8>>,
 }
 
 mod state_key {
@@ -1301,6 +1314,7 @@ mod state_key {
     pub const STARTED: u16 = 9;
     pub const FRONT_STARTED: u16 = 10;
     pub const FRONT_IS_OWN: u16 = 11;
+    pub const RESUME: u16 = 12;
 }
 
 impl TerminalState {
@@ -1343,6 +1357,9 @@ impl TerminalState {
         if let Some(own) = self.front_is_own {
             w.put_u8(state_key::FRONT_IS_OWN, u8::from(own));
         }
+        if let Some(resume) = &self.resume {
+            w.put(state_key::RESUME, resume);
+        }
         w.finish()
     }
 
@@ -1375,6 +1392,7 @@ impl TerminalState {
                 state_key::FRONT_IS_OWN => {
                     state.front_is_own = Some(tlv::read_u8(value, "state front is own")? & 1 != 0)
                 }
+                state_key::RESUME => state.resume = Some(value.to_vec()),
                 _ => {}
             }
         }

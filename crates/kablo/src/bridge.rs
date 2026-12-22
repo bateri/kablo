@@ -68,7 +68,7 @@ use kablo_proto::v1::{
 use kablo_proto::{SessionId, WIRE};
 
 use crate::handshake::{Opening, Served};
-use crate::kept::{self, Store};
+use crate::kept::Store;
 use crate::launch::{self, Failure};
 use crate::link::Link;
 use crate::mailbox::{self, Mailbox};
@@ -559,9 +559,9 @@ impl Bridge {
                                 .ok();
                         }
                     }
-                    (Some((_, record)), Message::Status) => outgoing.push(Packet::about(
+                    (Some((store, record)), Message::Status) => outgoing.push(Packet::about(
                         id.clone(),
-                        Message::StatusReply(kept::asleep(id.clone(), &record)),
+                        Message::StatusReply(store.status_of_sleeping(id.clone(), &record)),
                     )),
                     (Some((store, mut record)), Message::Keep(request)) => {
                         let directory = record.request.cwd.take();

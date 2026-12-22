@@ -2233,3 +2233,52 @@ fn the_line_being_typed_comes_from_the_stream_before_a_screen_that_came_after_an
     assert!(!image.windows(told.len()).any(|w| w == told));
     assert!(image.windows(9).any(|w| w == b"\x1b]8133;e\x07"));
 }
+
+#[test]
+fn a_resume_report_waits_in_the_outbox_whatever_the_screen_does() {
+    let mut screen = Screen::new(20, 4, 100);
+    let report = b"\x1b]7577;pid=1:time=2:clear=1:mac=ab\x1b\\";
+    // Split anywhere, ended by either terminator; a reset, an erase and the alternate
+    // screen leave it alone.
+    for byte in report {
+        screen.feed(std::slice::from_ref(byte));
+    }
+    screen.feed(b"\x1bc\x1b[?1049h\x1b[2J\x1b[3J\x1b]7577;second\x07\x1b]7501;x\x07");
+    let got: Vec<Vec<u8>> = screen.take_reports().into();
+    assert_eq!(
+        got,
+        [b"pid=1:time=2:clear=1:mac=ab".to_vec(), b"second".to_vec()]
+    );
+    assert!(screen.take_reports().is_empty());
+}
+
+#[test]
+fn a_resume_report_outlives_an_image_and_one_that_is_too_long_is_not_one() {
+    let mut screen = Screen::new(20, 4, 100);
+    screen.feed(b"\x1b]7577;kept\x07\x1b]7577;half");
+    screen.image();
+    screen.feed(b" done\x07");
+    let got: Vec<Vec<u8>> = screen.take_reports().into();
+    assert_eq!(got, [b"kept".to_vec(), b"half done".to_vec()]);
+
+    // The whole sequence, `ESC ] 7577 ;` and the two bytes of the longer terminator included.
+    let most = 16 * 1024 - b"\x1b]7577;\x1b\\".len();
+    for (length, taken) in [(most, 1), (most + 1, 0)] {
+        let mut sequence = b"\x1b]7577;".to_vec();
+        sequence.extend(std::iter::repeat_n(b'a', length));
+        sequence.extend_from_slice(b"\x1b\\");
+        screen.feed(&sequence);
+        assert_eq!(screen.take_reports().len(), taken, "{length}");
+    }
+
+    for i in 0..tail::REPORTS_KEPT + 1 {
+        screen.feed(format!("\x1b]7577;{i}\x07").as_bytes());
+    }
+    let got: Vec<Vec<u8>> = screen.take_reports().into();
+    assert_eq!(got.len(), tail::REPORTS_KEPT);
+    assert_eq!(
+        got.first().map(Vec::as_slice),
+        Some(&b"1"[..]),
+        "the oldest went"
+    );
+}

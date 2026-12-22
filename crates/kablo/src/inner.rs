@@ -78,6 +78,8 @@ use kablo_proto::tlv;
 pub use kablo_proto::v1::Exit;
 use kablo_proto::{Error, Protocol, Result, SessionId};
 
+pub use crate::resume::Token;
+
 /// What opens the handshake on this wire. It differs from the public
 /// signature, so a connection mixed up between the two is noticed.
 pub const SIGNATURE: &[u8] = b"KABLOW\0";
@@ -172,6 +174,9 @@ pub struct Adopt {
     /// questions for its first client (`NewSession::wait_for_client`); `None` when it
     /// keeps none, and from a warden that did not say.
     pub wait_for_client: Option<u32>,
+    /// The token the terminal's first program was given for its resume reports; `None` from
+    /// a warden that gave none.
+    pub token: Option<Token>,
 }
 
 /// Warden to relay.
@@ -254,6 +259,7 @@ mod key {
     pub const ADOPT_EXIT: u16 = 3;
     pub const ADOPT_WARDEN_VERSION: u16 = 4;
     pub const ADOPT_WAIT_FOR_CLIENT: u16 = 5;
+    pub const ADOPT_TOKEN: u16 = 6;
     pub const EXIT: u16 = 1;
     pub const TEXT: u16 = 1;
     pub const OFFSET: u16 = 1;
@@ -282,6 +288,7 @@ mod renewal_key {
     pub const EVER_READY: u16 = 15;
     pub const CHUNK: u16 = 16;
     pub const DELIVERED: u16 = 17;
+    pub const TOKEN: u16 = 18;
 }
 
 fn frame(kind: u8, payload: Vec<u8>) -> RawFrame {
@@ -327,6 +334,9 @@ impl Wire for ToRelay {
                 if let Some(wait) = adopt.wait_for_client.filter(|wait| *wait > 0) {
                     w.put_u32(key::ADOPT_WAIT_FOR_CLIENT, wait);
                 }
+                if let Some(token) = &adopt.token {
+                    w.put(key::ADOPT_TOKEN, token.as_str().as_bytes());
+                }
                 frame(to_relay::ADOPT, w.finish())
             }
             ToRelay::Go => frame(to_relay::GO, Vec::new()),
@@ -355,6 +365,7 @@ impl Wire for ToRelay {
                 let mut exit = None;
                 let mut warden_version = None;
                 let mut wait_for_client = None;
+                let mut token = None;
                 for entry in tlv::entries(p) {
                     let (k, value) = entry?;
                     match k {
@@ -370,6 +381,7 @@ impl Wire for ToRelay {
                             wait_for_client = Some(tlv::read_u32(value, "adopt wait for client")?)
                                 .filter(|wait| *wait > 0)
                         }
+                        key::ADOPT_TOKEN => token = Token::from_bytes(value),
                         _ => {}
                     }
                 }
@@ -380,6 +392,7 @@ impl Wire for ToRelay {
                     exit,
                     warden_version,
                     wait_for_client,
+                    token,
                 })
             }
             to_relay::GO => ToRelay::Go,
@@ -512,6 +525,8 @@ pub struct Renewal {
     pub chunk: u32,
     /// The shell's end was delivered to a client.
     pub delivered: bool,
+    /// [`Adopt::token`]; skipped by a build that knows none.
+    pub token: Option<Token>,
 }
 
 fn need<'a>(block: &'a [u8], key: u16, what: &'static str) -> Result<&'a [u8]> {
@@ -576,6 +591,9 @@ impl Wire for Renewal {
         w.put_u8(renewal_key::EVER_READY, u8::from(self.ever_ready));
         w.put_u32(renewal_key::CHUNK, self.chunk);
         w.put_u8(renewal_key::DELIVERED, u8::from(self.delivered));
+        if let Some(token) = &self.token {
+            w.put(renewal_key::TOKEN, token.as_str().as_bytes());
+        }
         Ok(frame(record::RENEWAL, w.finish()))
     }
 
@@ -644,6 +662,7 @@ impl Wire for Renewal {
                 "renewal chunk",
             )?,
             delivered: flag(p, renewal_key::DELIVERED, "renewal delivered")?,
+            token: last(p, renewal_key::TOKEN)?.and_then(Token::from_bytes),
         }))
     }
 }

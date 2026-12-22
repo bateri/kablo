@@ -1,6 +1,8 @@
 //! The sequence a read stopped in, the two modes the parser does not keep, and the shell's
 //! marks.
 
+use std::collections::VecDeque;
+
 use crate::kept::Kept;
 use crate::marks::Marks;
 use crate::skim;
@@ -49,6 +51,14 @@ const TAIL_KEEP: usize = 4096;
 /// command is open and goes back down to [`TAIL_KEEP`] when it ends.
 const APC_KEEP: usize = (64 << 20) + 4096;
 
+/// The most bytes a program resume report (`OSC 7577`) may be, its `ESC ]` and terminator
+/// included; a longer one cannot be verified, so it is not one.
+const REPORT_LIMIT: usize = 16 * 1024;
+
+/// How many reports wait for whoever takes them; a later one says what an earlier one said
+/// better, so the oldest goes.
+pub(crate) const REPORTS_KEPT: usize = 64;
+
 /// The bytes since the parser last stood in its **ground state**: a read that ended
 /// inside a CSI/OSC/DCS or inside one character's UTF-8 left them with no effect on
 /// `Term` yet — vte dispatches only at the final byte — so the image carries them
@@ -75,6 +85,9 @@ pub(crate) struct Tail {
     kept: Kept,
     /// The shell's marks the stream left.
     marks: Marks,
+    /// The bodies of the resume reports that ended and are not taken yet. They are not the
+    /// screen's to read: no erase, reset or prompt mark touches them.
+    reports: VecDeque<Vec<u8>>,
     /// How many bytes an application program command may hold ([`APC_KEEP`]; a test
     /// makes it small).
     apc_keep: usize,
@@ -88,6 +101,7 @@ impl Default for Tail {
             bytes: Vec::new(),
             kept: Kept::default(),
             marks: Marks::default(),
+            reports: VecDeque::new(),
             apc_keep: APC_KEEP,
         }
     }
@@ -196,7 +210,29 @@ impl Tail {
     /// The OSC open in [`Tail::bytes`] ends here and the parser dispatches it: its payload is
     /// what follows `ESC ]`.
     fn dispatch_osc(&mut self) {
-        self.marks.osc(self.bytes.get(2..).unwrap_or_default());
+        let payload = self.bytes.get(2..).unwrap_or_default();
+        match payload.strip_prefix(b"7577;") {
+            // The terminator is one byte or two.
+            Some(body) if self.bytes.len() + 2 <= REPORT_LIMIT => {
+                if self.reports.len() == REPORTS_KEPT {
+                    self.reports.pop_front();
+                }
+                self.reports.push_back(body.to_vec());
+            }
+            Some(_) => {}
+            None => self.marks.osc(payload),
+        }
+    }
+
+    /// The bodies of the resume reports that ended since they were last taken.
+    pub(crate) fn take_reports(&mut self) -> VecDeque<Vec<u8>> {
+        std::mem::take(&mut self.reports)
+    }
+
+    /// Puts back reports taken from the tail this one replaces, before any of its own.
+    pub(crate) fn put_reports(&mut self, mut reports: VecDeque<Vec<u8>>) {
+        reports.append(&mut self.reports);
+        self.reports = reports;
     }
 
     fn ground(&mut self) {

@@ -362,6 +362,25 @@ pub fn started_at(pid: u32) -> Option<u64> {
     start_time(&std::fs::read(format!("/proc/{pid}/stat")).ok()?, boot, hz)
 }
 
+/// The real and the effective uid of the process `pid`; `None` when it is gone
+/// or cannot be read.
+#[cfg(target_os = "macos")]
+pub fn uids(pid: u32) -> Option<(u32, u32)> {
+    bsd_info(pid).map(|info| (info.pbi_ruid, info.pbi_uid))
+}
+
+/// The real and the effective uid of the process `pid`, from the `Uid:` line of
+/// `/proc/<pid>/status`; `None` when it is gone or cannot be read.
+#[cfg(target_os = "linux")]
+pub fn uids(pid: u32) -> Option<(u32, u32)> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let mut ids = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))?
+        .split_ascii_whitespace();
+    Some((ids.next()?.parse().ok()?, ids.next()?.parse().ok()?))
+}
+
 /// The `btime` line of `/proc/stat`: the machine's boot, in seconds since the
 /// Unix epoch.
 #[cfg(any(target_os = "linux", test))]

@@ -1,0 +1,14 @@
+# warden to relay: adopt "work", whose program signs its resume reports with this token (the 3 descriptors travel beside this frame)
+01              # kind 0x01: adopt
+00              # channel 0: terminal session
+00              # session id length 0
+00 00 00 45     # payload length 69
+00 01           # tlv key 1
+00 00 00 04     #   length 4
+77 6f 72 6b     #   id "work"
+00 02           # tlv key 2
+00 00 00 04     #   length 4
+00 00 10 92     #   shell pid 4242
+00 06           # tlv key 6
+00 00 00 2b     #   length 43
+30 31 32 33 34 35 36 37 38 39 61 62 63 64 65 66 67 68 69 6a 41 42 43 44 45 46 47 48 49 4a 2d 5f 6b 6c 6d 6e 6f 70 71 72 73 74 75  #   token "0123456789abcdefghijABCDEFGHIJ-_klmnopqrstu"

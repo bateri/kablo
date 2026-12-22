@@ -15,7 +15,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 
 use kablo_proto::v1::{Exit, NewSession, Size};
 
-use crate::sys;
+use crate::{resume, sys};
 
 /// The size of a terminal nobody asked a size for.
 pub const DEFAULT_SIZE: Size = Size {
@@ -60,6 +60,25 @@ pub fn open(size: Size) -> io::Result<Pty> {
     sys::set_window_size(master.as_fd(), size)?;
     utf8_input(&slave);
     Ok(Pty { master, slave })
+}
+
+/// The device number of the terminal of `master`, as [`sys::lineage`] spells a
+/// controlling terminal; `None` when it cannot be read.
+pub(crate) fn terminal_device(master: BorrowedFd<'_>) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let name = slave_name(master).ok()?;
+    let device = std::fs::metadata(OsStr::from_bytes(name.to_bytes()))
+        .ok()?
+        .rdev();
+    // Linux says the number in `/proc/<pid>/stat` in another layout than `stat`.
+    #[cfg(target_os = "linux")]
+    let number = {
+        let (major, minor) = (libc::major(device), libc::minor(device));
+        u64::from((minor & 0xff) | (major << 8) | ((minor & !0xff) << 12))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let number = u64::from(device as u32);
+    Some(number)
 }
 
 /// The path of the slave side of `master`.
@@ -135,9 +154,21 @@ fn utf8_input(slave: &OwnedFd) {
 ///
 /// The environment is the keeper's own, with `TERM` and `COLORTERM` set to
 /// what a modern terminal has (the request may override them), then the
-/// request's variables. The program never sees a descriptor the keeper holds:
-/// all of them are close-on-exec.
+/// request's variables. A program resume token is never passed on: the
+/// terminal the keeper runs under, or the request, may hold one of another
+/// terminal. The program never sees a descriptor the keeper holds: all of them
+/// are close-on-exec.
 pub fn spawn(slave: &OwnedFd, request: &NewSession) -> io::Result<Child> {
+    spawn_with_token(slave, request, None)
+}
+
+/// [`spawn`], with the token of this terminal's resume reports in the
+/// program's environment.
+pub(crate) fn spawn_with_token(
+    slave: &OwnedFd,
+    request: &NewSession,
+    token: Option<&str>,
+) -> io::Result<Child> {
     let mut command = match request.argv.split_first() {
         Some((program, args)) => {
             let mut command = Command::new(OsStr::from_bytes(program));
@@ -160,6 +191,10 @@ pub fn spawn(slave: &OwnedFd, request: &NewSession) -> io::Result<Child> {
     for (name, value) in &request.env {
         command.env(OsStr::from_bytes(name), OsStr::from_bytes(value));
     }
+    match token {
+        Some(token) => command.env(resume::TOKEN_VAR, token),
+        None => command.env_remove(resume::TOKEN_VAR),
+    };
     if let Some(cwd) = &request.cwd {
         command.current_dir(OsStr::from_bytes(cwd));
         // A shell takes `PWD` only if it names the directory it is in.

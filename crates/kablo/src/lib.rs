@@ -34,6 +34,7 @@ mod process;
 mod procinfo;
 pub mod pty;
 mod relay;
+mod resume;
 mod revive;
 mod scan;
 pub mod sockdir;

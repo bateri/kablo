@@ -1,0 +1,12 @@
+# state of "work": zsh in the foreground, and claude comes back with the terminal after a restart
+8b                                # kind 0x8b: state
+00                                # channel 0: terminal session
+04                                # session id length 4
+00 00 00 15                       # payload length 21
+77 6f 72 6b                       # session id "work"
+00 01                             # tlv key 1
+00 00 00 03                       #   length 3
+7a 73 68                          #   foreground program "zsh"
+00 0c                             # tlv key 12
+00 00 00 06                       #   length 6
+63 6c 61 75 64 65                 #   comes back: "claude"

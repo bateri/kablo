@@ -66,7 +66,7 @@ use std::time::{Duration, Instant};
 use kablo_proto::SessionId;
 use kablo_proto::v1::{Exit, Message, NewSession};
 
-use crate::inner::{self, Adopt, Decoder, INNER, Renewal, ToRelay, ToWarden};
+use crate::inner::{self, Adopt, Decoder, INNER, Renewal, ToRelay, ToWarden, Token};
 use crate::journal::{self, Journal};
 use crate::pty;
 use crate::sockdir;
@@ -315,6 +315,9 @@ struct Warden {
     /// (`NewSession::wait_for_client`): a relay is told what is left of it. Not carried
     /// through a renewal: the wait is a session's first seconds.
     wait_for_client: Option<Instant>,
+    /// What the terminal's first program signs its resume reports with: made for this
+    /// terminal, given to its environment and to every relay, and written nowhere.
+    token: Option<Token>,
 }
 
 impl Warden {
@@ -337,9 +340,11 @@ impl Warden {
             _ => pty::DEFAULT_SIZE,
         };
         let pty = pty::open(size).map_err(|e| format!("cannot open a terminal: {e}"))?;
-        let mut child = pty::spawn(&pty.slave, request)
-            .and_then(sys::Proc::new)
-            .map_err(|e| format!("cannot start the program: {e}"))?;
+        let token = Token::new();
+        let mut child =
+            pty::spawn_with_token(&pty.slave, request, token.as_ref().map(Token::as_str))
+                .and_then(sys::Proc::new)
+                .map_err(|e| format!("cannot start the program: {e}"))?;
         let pty::Pty { master, slave } = pty;
         // Our copy of the slave must go: while it is open the master never
         // sees the program's end.
@@ -390,6 +395,7 @@ impl Warden {
             wait_for_client: request
                 .wait_for_client
                 .map(|wait| Instant::now() + Duration::from_millis(u64::from(wait))),
+            token,
         })
     }
 
@@ -414,6 +420,7 @@ impl Warden {
             ever_ready,
             chunk,
             delivered,
+            token,
         } = renewal;
         let numbers = [master, journal, listener, relay_chan];
         let mut sorted = numbers;
@@ -490,6 +497,7 @@ impl Warden {
             control: None,
             chunk: usize::try_from(chunk).unwrap_or(4096),
             wait_for_client: None,
+            token,
         };
         warden.send(relay_serial, &ToRelay::Renewed(crate::release()));
         if ended {
@@ -842,6 +850,7 @@ impl Warden {
                     .ok()
                     .filter(|left| *left > 0)
             }),
+            token: self.token.clone(),
         });
         let fds = [
             self.master.as_raw_fd(),
@@ -1076,6 +1085,7 @@ impl Warden {
             ever_ready: self.ever_ready,
             chunk,
             delivered: self.delivered,
+            token: self.token.clone(),
         };
         let mut record = Vec::new();
         if inner::write(&mut record, &renewal).is_err() {

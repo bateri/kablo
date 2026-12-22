@@ -217,6 +217,7 @@ The TLV block of `status_reply` and `created`, and the value of each entry in
 | 20 | u64 | `output_at`: when the relay last read output from the terminal, in whole seconds on the same clock; absent until it has read some |
 | 21 | bytes | `client`: the name of one attached client, empty for one that gave none; repeated, one entry per client counted in `clients`, in the order their connections were made; at most 64 entries of at most 63 bytes of UTF-8 each |
 | 22 | block | `activity`: what the terminal's stream says of the program that runs in it (`activity`, below); absent from a relay from before it |
+| 23 | bytes | `resume`: as in `state` |
 
 Keys 17 to 20 are written only when known. They come from the process table
 and from the relay's own clock, never from what the program wrote, so a
@@ -242,7 +243,7 @@ question came: a client that left, or sent `detach`, before somebody asked is
 not counted in `clients`, whichever connection either of them was on.
 `list_reply` is a block of entries with key 1 (`session`), each holding one
 status block, and key 2 (`sleeping`) for each session that is kept and does not run: its
-`state` is 3 and its `pid` 0, and only its directory, size and label are known. They have a
+`state` is 3 and its `pid` 0, and only its directory, size, label and `resume` are known. They have a
 key of their own so that a reader from before, which would take a state it does not know for
 an ended session, skips them. Keys 3, 4 and 13 to 15 are the terminal's state as `state` says it
 (below), looked at when the question came.
@@ -266,6 +267,7 @@ Every key is optional and an absent one reads as nothing.
 | 9 | u64 | `started`: as `status` key 17 |
 | 10 | u64 | `front_started`: as `status` key 18 |
 | 11 | u8 | `front_is_own`: as `status` key 19 |
+| 12 | bytes | `resume`: the name of the program that comes back with the terminal when it is started again after a restart (see *Program resume*), the name the system gave the process that reported it, as `program` is said; only for a terminal that is kept. Never its command line. A client that shows it to a person removes control characters first |
 
 A `state` is **the whole of it**: a key that is absent is nothing now, not "as
 before", so a client keeps the last one it was given and replaces it. The server
@@ -541,6 +543,36 @@ or the keeper dies. Records of
 terminals that do not run and were not written for thirty days are removed when a bridge
 starts. It is a request like `status`: nothing is said when it is done, and a server
 from before this message skips it.
+
+**Program resume.** The first program of every terminal is given `OSC7577_TOKEN` in its
+environment, 43 characters of `[A-Za-z0-9_-]` made anew for the terminal from the system's
+random source: an inherited value or one in `new`'s variables is taken out. The token is
+written to no file, no log, no message of this protocol and no debug output; a program
+uses it to sign an `OSC 7577` report (the Program Resume Protocol), which says how it is to
+be brought back after a restart. The server reads the reports from the terminal's output,
+which reaches a client unchanged, and judges each as the protocol says:
+
+- A report whose `mac` is not the SHA-256 of its body and the token, whose `time` differs
+  from the server's clock by more than 60 seconds or is earlier than that of the last
+  report accepted for the same `pid`, or that is longer than 16 KiB, is ignored: nothing
+  changes. A terminal has no token when it was started by a keeper from before this, or
+  there was no randomness to be had.
+- A report that passes those and is malformed, or has a key in `need` that this server does
+  not implement (it knows `pid`, `time`, `mac`, `argv`, `cwd`, `clear` and `need`), more
+  than 256 arguments, a first argument that is neither a bare name nor an absolute path, a
+  relative `cwd` or a control character, or whose `pid` is not a live process of the
+  server's user with the terminal as its controlling terminal, is rejected, and takes the
+  record of that `pid` with it.
+- A terminal has one record, the last report accepted. `clear` removes its owner's record.
+  Nothing else in the stream touches it (a reset, an erase, the alternate screen, the
+  prompt marks).
+
+The record goes two seconds after its owner exits, when the terminal lives on: one that
+ends first keeps it, so that a shutdown that ends the program just before its terminal
+loses nothing. A relay that starts anew reads it again and watches the owner by its pid and
+start time. For a kept terminal it is written to `resume`, beside `request` and `screen`, as
+it is accepted and removed, readable by the user alone, and it goes wherever the rest of the
+terminal's record goes.
 
 **Sleeping sessions.** A session whose record is there and whose processes are not (the
 machine restarted, or they were killed) sleeps. An `attach` with bit 5 of its view's flags
@@ -1315,6 +1347,8 @@ and the app. The program is the *sender*, the app is the bridge's *client*.
 - What `keep` and the flag of `forget` added is of this kind: a new kind (0x15) and a
   new byte of flags, with fixtures of their own. A server from before skips `keep`, and
   a `forget` with the byte is an ordinary `forget` to it.
+- What program resume added is of this kind: key 23 of `status` and key 12 of `state`,
+  with fixtures of their own.
 - What `watch` and `activity` added is of this kind: a new kind (0x14) and new keys,
   with fixtures of their own. A reader from before skips both, so it reads every
   message it read and no more; a server from before skips `watch` and answers none, and

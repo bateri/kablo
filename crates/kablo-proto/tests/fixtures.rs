@@ -788,6 +788,26 @@ fn messages() -> Vec<(&'static str, Packet)> {
             work(Message::TerminalState(claude_at_work())),
         ),
         (
+            "state_resume",
+            work(Message::TerminalState(terminal(|state| {
+                state.program = Some(b"zsh".to_vec());
+                state.resume = Some(b"claude".to_vec());
+            }))),
+        ),
+        (
+            "status_reply_resume",
+            work(Message::StatusReply(with(Status::new(id("work")), |s| {
+                s.state = State::SLEEPING;
+                s.size = Size {
+                    cols: 80,
+                    rows: 24,
+                    xpixel: 0,
+                    ypixel: 0,
+                };
+                s.resume = Some(b"claude".to_vec());
+            }))),
+        ),
+        (
             "state_activity_unknown",
             work(Message::TerminalState(terminal(|state| {
                 state.activity = Some(with(Activity::default(), |a| a.title = Some("zsh".into())));
@@ -1688,9 +1708,9 @@ fn a_status_from_before_the_times_reads_them_as_unknown() {
     let own = with(old.clone(), |s| s.front_is_own = Some(true));
     assert_eq!(Status::from_block(&own.to_block()).unwrap(), own);
     // A reader that knows none of the keys skips them (this one does not know
-    // key 23 either) and reads what it does know.
+    // key 24 either) and reads what it does know.
     let mut future = newer.to_block();
-    future.extend_from_slice(&[0, 23, 0, 0, 0, 2, 1, 2]);
+    future.extend_from_slice(&[0, 24, 0, 0, 0, 2, 1, 2]);
     assert_eq!(Status::from_block(&future).unwrap(), newer);
     // A value of the wrong length is not read as another.
     for entry in [

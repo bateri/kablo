@@ -161,6 +161,19 @@ fn arg0_of(pid: u32) -> Option<Vec<u8>> {
     (!word.is_empty() && word.len() < ARG0_LIMIT).then(|| word.to_vec())
 }
 
+/// The name a person is shown for the process `pid` (see [`shown_name`]); `None` when it
+/// cannot be read.
+pub(crate) fn program_of(pid: u32) -> Option<Vec<u8>> {
+    let kernel = name_of(pid)?;
+    let arg0 = is_version(&kernel).then(|| arg0_of(pid)).flatten();
+    Some(shown_name(&kernel, arg0.as_deref()))
+}
+
+/// The working directory of the process `pid`; `None` when it cannot be read.
+pub(crate) fn directory_of(pid: u32) -> Option<Vec<u8>> {
+    cwd_of(pid)
+}
+
 /// The directory the shell `pid` is in. The first process of a terminal may be one of another
 /// user that only waits for the shell (macOS' `login`), whose directory cannot be read: then
 /// it is its child's.

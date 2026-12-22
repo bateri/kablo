@@ -86,6 +86,7 @@ mod text;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -272,6 +273,13 @@ impl Screen {
         if self.forgetting {
             self.forget_history();
         }
+    }
+
+    /// The bodies (what follows `7577;`) of the program resume reports the stream has ended
+    /// since they were last taken, oldest first. They are not verified: the screen reads the
+    /// stream, and who holds the terminal's token judges them. The newest few are kept.
+    pub fn take_reports(&mut self) -> VecDeque<Vec<u8>> {
+        self.tail.take_reports()
     }
 
     /// What the stream says of the program that runs in the terminal: the records it keeps with
@@ -466,6 +474,9 @@ impl Screen {
         self.tail.marks().write(&mut image);
         image.extend_from_slice(self.tail.bytes());
 
+        // Reports not taken yet are not the image's to carry and outlive it.
+        let reports = self.tail.take_reports();
+
         // The terminal is spent: a new one learns everything from the image, the title
         // included.
         self.heard.lock().title = None;
@@ -474,6 +485,7 @@ impl Screen {
         self.parser = Processor::new();
         self.tail = Tail::default();
         self.feed(&image);
+        self.tail.put_reports(reports);
         self.tail.marks_mut().set_status(status);
         // The image holds no question, but whatever the rebuild said is not the
         // program's to hear; what was waiting before is.

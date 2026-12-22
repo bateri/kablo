@@ -25,6 +25,7 @@
 //! caught up, and the relay notifies it only when it is parked (an atomic says so), so a
 //! read costs no system call while the worker is running. An idle relay never wakes it.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -72,6 +73,10 @@ pub(crate) const SCREEN_RESTARTS: u32 = 8;
 /// How many times the worker steps aside for a thread that is waiting for the lock before it
 /// takes the lock again regardless.
 const MAKE_WAY: u32 = 64;
+
+/// How many program resume reports wait for the relay; a later one says what an earlier one
+/// said better, so the oldest goes.
+const REPORTS_KEPT: usize = 64;
 
 /// What one piece of feeding came to.
 pub(crate) enum Piece {
@@ -124,6 +129,11 @@ pub(crate) struct ScreenState {
     /// Moves, under the lock, whenever the screen's status or title may have changed: the
     /// relay reads it without the lock to know that it is worth taking ([`Core::version`]).
     version: Arc<AtomicU64>,
+    /// The program resume reports the screen has read and the relay has not taken
+    /// ([`Core::take_reports`]): kept here, so that a screen that is built again loses none.
+    reports: VecDeque<Vec<u8>>,
+    /// Set under the lock when `reports` gains one, so that the relay looks without it.
+    reported: Arc<AtomicBool>,
 }
 
 impl ScreenState {
@@ -138,7 +148,22 @@ impl ScreenState {
             scratch: vec![0; SCREEN_CHUNK],
             seen,
             version: Arc::new(AtomicU64::new(0)),
+            reports: VecDeque::new(),
+            reported: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Moves what the screen has read of the program resume reports here.
+    fn collect(&mut self) {
+        let mut new = self.screen.take_reports();
+        if new.is_empty() {
+            return;
+        }
+        self.reports.append(&mut new);
+        while self.reports.len() > REPORTS_KEPT {
+            self.reports.pop_front();
+        }
+        self.reported.store(true, Ordering::Release);
     }
 
     /// Moves the version if what the screen says of the program's status or title is not what
@@ -199,6 +224,7 @@ impl ScreenState {
                 self.screen.feed(self.scratch.get(..n).unwrap_or_default());
                 self.at += n as u64;
                 self.observe();
+                self.collect();
                 let replies = self.screen.take_replies();
                 if !replies.is_empty() && mode != Feed::Spent {
                     self.last_reply = self.last_reply.max(self.at);
@@ -335,6 +361,8 @@ pub(crate) struct Core {
     /// A copy of the state's `version`: it moves when the screen's status or title may have
     /// changed, so the relay takes the lock for them only then.
     version: Arc<AtomicU64>,
+    /// A copy of the state's `reported`.
+    reported: Arc<AtomicBool>,
     /// The worker waits on `wake` and says so, so that the relay notifies it only then.
     parked: AtomicBool,
     wake: Condvar,
@@ -349,6 +377,7 @@ impl Core {
         Arc::new(Core {
             parsed: AtomicU64::new(state.at),
             version: Arc::clone(&state.version),
+            reported: Arc::clone(&state.reported),
             state: Mutex::new(state),
             journal,
             parked: AtomicBool::new(false),
@@ -376,6 +405,14 @@ impl Core {
     /// How far the screen was last known to have got.
     pub(crate) fn parsed(&self) -> u64 {
         self.parsed.load(Ordering::Acquire)
+    }
+
+    /// The program resume reports the screen has read since they were last taken. Takes
+    /// the lock only when there is one.
+    pub(crate) fn take_reports(&self) -> Option<VecDeque<Vec<u8>>> {
+        self.reported
+            .swap(false, Ordering::AcqRel)
+            .then(|| std::mem::take(&mut self.lock().reports))
     }
 
     /// A number that moves whenever the screen's status or title may have changed; equal

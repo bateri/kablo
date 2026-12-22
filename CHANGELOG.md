@@ -30,6 +30,7 @@ section is not released.
 
 - **A terminal can be kept on disk.** bateri can ask kablo to keep how a terminal was started and what it shows, so that it can be started again later. The screen and history are then written to `~/.local/share/bateri/kept/`, readable only by you, and removed when you end the terminal or exit its program; the line being typed is never in them.
 - **A kept terminal comes back after a restart.** An app that asks for it gets the same terminal number, a new shell in the directory the old one was in, and the old screen and history above it. `kablo list` shows the ones waiting as `sleeping`, and `kablo end` removes one.
+- **A program can say how to bring it back after a restart** (`OSC 7577`, the Program Resume Protocol). The first program of every terminal gets `OSC7577_TOKEN`, and a report signed with it by a program of the terminal is kept with a kept terminal. `kablo list --json` has the name of that program in `resume`, never its command, and `kablo-proto`'s `Status` and `TerminalState` have a `resume` field. Printed text and remote hosts cannot make a record.
 
 ### Changed
 

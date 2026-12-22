@@ -120,6 +120,7 @@ use crate::mirror::{
 };
 use crate::procinfo;
 use crate::pty;
+use crate::resume::Resume;
 use crate::sockdir;
 use crate::sys;
 use crate::typing;
@@ -604,6 +605,9 @@ struct Relay {
     stop: Option<OwnedFd>,
     /// Whether a client was attached at the end of the last turn of the loop.
     had_attached: bool,
+    /// The program resume record of the terminal (`OSC 7577`), and the token its reports
+    /// are judged with.
+    resume: Resume,
 }
 
 enum Source {
@@ -612,6 +616,8 @@ enum Source {
     Master,
     Client(usize),
     Stop,
+    /// The owner of the resume record.
+    Owner,
 }
 
 impl Relay {
@@ -667,6 +673,7 @@ impl Relay {
                 .min(MAX_HISTORY),
         )
         .unwrap_or_default();
+        let terminal = pty::terminal_device(master.as_fd());
         let size = sys::window_size(master.as_fd())
             .ok()
             .filter(|size| size.cols > 0 && size.rows > 0)
@@ -751,6 +758,7 @@ impl Relay {
             keeping: None,
             stop: None,
             had_attached: false,
+            resume: Resume::new(adopt.token, terminal),
         };
         relay.hold_spare();
         if let Some(dir) = relay.directory() {
@@ -758,6 +766,7 @@ impl Relay {
                 Keeping::resume(&relay.id, &dir, relay.child_pid, relay.journal.origin());
             if relay.keeping.is_some() {
                 relay.heed_stop();
+                relay.recall_resume();
             }
         }
         Ok(relay)
@@ -818,6 +827,10 @@ impl Relay {
                 set.push(sys::want(stop.as_raw_fd(), libc::POLLIN));
                 sources.push(Source::Stop);
             }
+            if let Some(owner) = self.resume.watch() {
+                set.push(sys::want(owner.as_raw_fd(), libc::POLLIN));
+                sources.push(Source::Owner);
+            }
             // The look after output or input waits on the clock, and only while
             // there is someone to tell (attached, or watching).
             if self.exit.is_some() || self.listening() == 0 {
@@ -851,11 +864,15 @@ impl Relay {
                         }
                     }
                     Source::Stop => self.stop_signalled(),
+                    Source::Owner => self.resume.owner_exited(),
                 }
             }
             self.answer_questions();
             self.answer_pings();
+            self.take_reports();
             self.look_at_the_terminal();
+            // What the screen's thread read while the terminal was looked at.
+            self.take_reports();
             for i in 0..self.clients.len() {
                 self.drive(i);
             }
@@ -868,6 +885,10 @@ impl Relay {
             self.deliver_if_due(Instant::now());
             self.stop_waiting_for_a_client(Instant::now());
             self.tend_the_kept(Instant::now());
+            if self.resume.fire(Instant::now(), self.exit.is_none()) {
+                self.keep_resume();
+                self.settle.arm(Instant::now());
+            }
             if self.is_orphaned() {
                 self.quit = true;
             }
@@ -877,6 +898,8 @@ impl Relay {
                 // The terminal is not read any more: what was typed and not
                 // yet taken is the last thing this relay does for it.
                 self.flush_input();
+                // What the screen has read is not read again by the next relay.
+                self.take_reports();
                 if self.leaving_for_good() {
                     // The keeper is gone and nobody ended the terminal: a shutdown takes the
                     // keeper and the shell before the signal that stops this relay comes.
@@ -1304,6 +1327,7 @@ impl Relay {
             self.started_of(front)
         };
         state.activity = Some(self.activity_now());
+        state.resume = self.resume_name();
         state
     }
 
@@ -2189,6 +2213,57 @@ impl Relay {
             keeping.arm(Instant::now());
             self.heed_stop();
         }
+        self.keep_resume();
+    }
+
+    /// Takes back the resume record kept with the terminal, if there is one.
+    fn recall_resume(&mut self) {
+        if let Some(record) = self.keeping.as_ref().and_then(Keeping::resume_record) {
+            self.resume.recall(record);
+        }
+    }
+
+    /// Writes the resume record as it is now to the terminal's record, if it is kept.
+    fn keep_resume(&mut self) {
+        if let Some(keeping) = &mut self.keeping {
+            keeping.put_resume(self.resume.record());
+        }
+    }
+
+    /// Judges the resume reports the screen has read since the last time, and keeps what
+    /// they say.
+    fn take_reports(&mut self) {
+        let Some(reports) = self.core.take_reports() else {
+            return;
+        };
+        // Nothing runs in a terminal whose program ended.
+        if self.exit.is_some() {
+            return;
+        }
+        let Some(now) = sys::unix_now() else {
+            return;
+        };
+        let mut changed = false;
+        for body in reports {
+            changed |= self.resume.report(&body, now);
+        }
+        if changed {
+            self.keep_resume();
+            // The clients are told what comes back.
+            self.settle.arm(Instant::now());
+        }
+    }
+
+    /// The name of the program that comes back with this terminal: only a terminal that is
+    /// kept brings one back.
+    fn resume_name(&mut self) -> Option<Vec<u8>> {
+        self.keeping
+            .as_ref()
+            .filter(|keeping| !keeping.is_ending())?;
+        if self.resume.rename() {
+            self.keep_resume();
+        }
+        self.resume.record().map(|record| record.name.clone())
     }
 
     /// Takes a signal to stop through a pipe, so that what is kept is written first.
@@ -2600,6 +2675,7 @@ impl Relay {
             self.keeping = Keeping::revived(&self.id, &dir, self.child_pid, offset);
             if self.keeping.is_some() {
                 self.heed_stop();
+                self.recall_resume();
             }
         }
     }
@@ -2634,6 +2710,7 @@ impl Relay {
     }
 
     fn status(&mut self) -> Status {
+        self.take_reports();
         let mut status = Status::new(self.id.clone());
         status.pid = self.child_pid;
         if self.exit.is_none() {
@@ -2656,6 +2733,7 @@ impl Relay {
                 sys::started_at(front)
             };
             status.output_at = self.output_at;
+            status.resume = self.resume_name();
         }
         status.started = self.started;
         status.size = sys::window_size(self.master.as_fd()).unwrap_or_default();
@@ -2860,6 +2938,7 @@ impl Relay {
             pause,
             dropped_behind,
             first_client,
+            self.resume.timeout(now),
             self.keeping
                 .as_ref()
                 .and_then(|keeping| keeping.timeout(now)),
@@ -3044,6 +3123,7 @@ mod tests {
             keeping: None,
             stop: None,
             had_attached: false,
+            resume: Resume::new(None, None),
         };
         let _ = std::fs::remove_file(&path);
         (relay, pty.slave)

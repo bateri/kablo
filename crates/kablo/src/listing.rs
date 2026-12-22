@@ -255,6 +255,10 @@ pub fn json(statuses: &[Status]) -> String {
         json_optional(&mut out, status.program.as_deref());
         out.push_str(",\"directory\":");
         json_optional(&mut out, status.cwd.as_deref());
+        // The name of the program that comes back with a kept terminal, never its command,
+        // which may hold secrets.
+        out.push_str(",\"resume\":");
+        json_optional(&mut out, status.resume.as_deref());
         let _ = write!(
             out,
             ",\"cols\":{},\"rows\":{},\"xpixel\":{},\"ypixel\":{}",
