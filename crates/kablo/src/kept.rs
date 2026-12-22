@@ -1,7 +1,7 @@
 //! What kablo keeps on disk of a terminal that a `keep` named, so that it can be started again
 //! after the computer restarts: `~/.local/share/bateri/kept/<id>/`, with `request` (how it is
 //! to be started, its directory included) and `screen` (what its primary screen and history
-//! showed, `kablo_screen::Screen::kept_lines`).
+//! showed, `kablo_screen::Screen::keep`).
 //!
 //! `screen` is a header and records, each saying `drop so many lines at the front, so many at
 //! the back, add these`, closed by a checksum. A record is appended when the screen changed;
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use kablo_proto::SessionId;
 use kablo_proto::v1::{Message, NewSession, Packet, State, Status, read_packet};
-use kablo_screen::Keeper;
+use kablo_screen::{Change, Keeper};
 
 use crate::sockdir;
 use crate::sys;
@@ -426,7 +426,16 @@ fn older_than(kept: &[Vec<u8>], shown: &[Vec<u8>]) -> usize {
             return at.saturating_sub(skip);
         }
     }
-    kept.len()
+    // The file may begin further on than the screen, cut by its limit: then none of it is
+    // from before what the screen has.
+    let head = kept.get(..kept.len().min(MEET)).unwrap_or_default();
+    let shown: Vec<Vec<u8>> = shown.iter().map(|line| text_of(line)).collect();
+    let within = !head.iter().all(|line| line.trim_ascii().is_empty())
+        && (0..shown.len()).any(|at| {
+            let count = head.len().min(shown.len() - at);
+            shown.get(at..at + count) == head.get(..count)
+        });
+    if within { 0 } else { kept.len() }
 }
 
 /// The text of a kept line without what dresses it: two writers of one line may colour or
@@ -515,6 +524,11 @@ fn next_record(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     (u64::from_le_bytes(*sum) == checksum(body)).then_some((body, rest))
 }
 
+fn take_line(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = take_u32(bytes)?;
+    rest.split_at_checked(usize::try_from(len).ok()?)
+}
+
 /// Applies a record's body; `None` when it does not fit what is there.
 fn apply(kept: &mut Kept, body: &[u8]) -> Option<()> {
     let (columns, body) = take_u16(body)?;
@@ -527,13 +541,29 @@ fn apply(kept: &mut Kept, body: &[u8]) -> Option<()> {
     let left = kept.lines.len().checked_sub(front.checked_add(back)?)?;
     let mut added = Vec::new();
     for _ in 0..count {
-        let (len, rest) = take_u32(body)?;
-        let (line, rest) = rest.split_at_checked(usize::try_from(len).ok()?)?;
+        let (line, rest) = take_line(body)?;
         added.push(line.to_vec());
         body = rest;
     }
+    // Then the lines that are not what they were, when there are any: how many, and each
+    // with its place among those that stay.
+    let mut patched = Vec::new();
+    if !body.is_empty() {
+        let (count, rest) = take_u32(body)?;
+        body = rest;
+        for _ in 0..count {
+            let (at, rest) = take_u32(body)?;
+            let (line, rest) = take_line(rest)?;
+            let at = usize::try_from(at).ok().filter(|&at| at < left)?;
+            patched.push((at, line.to_vec()));
+            body = rest;
+        }
+    }
     kept.lines.drain(..front);
     kept.lines.truncate(left);
+    for (at, line) in patched {
+        *kept.lines.get_mut(at)? = line;
+    }
     kept.lines.append(&mut added);
     kept.columns = columns;
     kept.rows = rows;
@@ -552,8 +582,24 @@ fn length(len: usize) -> u32 {
 }
 
 /// A framed record.
-fn record(size: (u16, u16), front: usize, back: usize, lines: &[Vec<u8>]) -> Vec<u8> {
-    let body_len = RECORD_HEAD + lines.iter().map(|line| 4 + line.len()).sum::<usize>();
+fn record<L: AsRef<[u8]>>(
+    size: (u16, u16),
+    front: usize,
+    back: usize,
+    lines: &[L],
+    patched: &[(usize, &[u8])],
+) -> Vec<u8> {
+    let patches = patched
+        .iter()
+        .map(|(_, line)| 8 + line.len())
+        .sum::<usize>();
+    let patches = if patched.is_empty() { 0 } else { 4 + patches };
+    let body_len = RECORD_HEAD
+        + lines
+            .iter()
+            .map(|line| 4 + line.as_ref().len())
+            .sum::<usize>()
+        + patches;
     let mut out = Vec::with_capacity(body_len + FRAME);
     out.extend_from_slice(&length(body_len).to_le_bytes());
     out.extend_from_slice(&size.0.to_le_bytes());
@@ -562,8 +608,17 @@ fn record(size: (u16, u16), front: usize, back: usize, lines: &[Vec<u8>]) -> Vec
     out.extend_from_slice(&length(back).to_le_bytes());
     out.extend_from_slice(&length(lines.len()).to_le_bytes());
     for line in lines {
+        let line = line.as_ref();
         out.extend_from_slice(&length(line.len()).to_le_bytes());
         out.extend_from_slice(line);
+    }
+    if !patched.is_empty() {
+        out.extend_from_slice(&length(patched.len()).to_le_bytes());
+        for &(at, line) in patched {
+            out.extend_from_slice(&length(at).to_le_bytes());
+            out.extend_from_slice(&length(line.len()).to_le_bytes());
+            out.extend_from_slice(line);
+        }
     }
     let sum = checksum(out.get(4..).unwrap_or_default());
     out.extend_from_slice(&sum.to_le_bytes());
@@ -574,7 +629,8 @@ fn record(size: (u16, u16), front: usize, back: usize, lines: &[Vec<u8>]) -> Vec
 pub fn screen_bytes(kept: &Kept) -> Vec<u8> {
     let mut bytes = SCREEN_MAGIC.to_vec();
     bytes.push(VERSION);
-    bytes.extend_from_slice(&record((kept.columns, kept.rows), 0, 0, &kept.lines));
+    let size = (kept.columns, kept.rows);
+    bytes.extend_from_slice(&record(size, 0, 0, &kept.lines, &[]));
     bytes
 }
 
@@ -658,7 +714,33 @@ fn cap(lines: &mut Vec<Vec<u8>>, limit: usize) {
 struct OnDisk {
     len: u64,
     size: (u16, u16),
-    marks: Vec<u64>,
+    /// The mark of each line of the file and what it takes in it.
+    lines: Vec<(u64, u32)>,
+    /// How many of the writer's own lines come before the file's first: they are over the
+    /// limit.
+    skipped: usize,
+}
+
+/// A line's mark and what it takes in the file.
+fn measure(line: &[u8]) -> (u64, u32) {
+    (checksum(line), length(line.len() + 4))
+}
+
+/// What all of `lines` take.
+fn sum(lines: &[(u64, u32)]) -> u64 {
+    lines.iter().map(|&(_, takes)| u64::from(takes)).sum()
+}
+
+/// What the lines of terminal `id` may take, when all of them take `live`: the limit of one
+/// terminal, or an equal share when they and the others' are over the total.
+fn limit_of(store: &Store, id: &SessionId, live: u64) -> u64 {
+    let (others, count) = store.others(id);
+    let one = SCREEN_LIMIT as u64;
+    if others + live.min(one) > TOTAL_LIMIT {
+        (TOTAL_LIMIT / (count + 1)).min(one)
+    } else {
+        one
+    }
 }
 
 /// The writer of one terminal's `screen` file.
@@ -677,14 +759,15 @@ impl ScreenFile {
         size: (u16, u16),
         mut lines: Vec<Vec<u8>>,
     ) -> io::Result<()> {
+        let given = lines.len();
         cap(&mut lines, SCREEN_LIMIT);
-        let (others, count) = store.others(id);
-        let live: u64 = lines.iter().map(|line| line.len() as u64 + 4).sum();
-        if others + live > TOTAL_LIMIT {
-            let share = TOTAL_LIMIT / (count + 1);
-            cap(&mut lines, usize::try_from(share).unwrap_or(SCREEN_LIMIT));
-        }
-        let marks: Vec<u64> = lines.iter().map(|line| checksum(line)).collect();
+        let all: u64 = lines.iter().map(|line| line.len() as u64 + 4).sum();
+        cap(
+            &mut lines,
+            usize::try_from(limit_of(store, id, all)).unwrap_or(SCREEN_LIMIT),
+        );
+        let skipped = given - lines.len();
+        let measures: Vec<(u64, u32)> = lines.iter().map(|line| measure(line)).collect();
         let Some(dir) = store.dir(id) else {
             return Ok(());
         };
@@ -692,24 +775,25 @@ impl ScreenFile {
         let there = std::fs::metadata(&path).ok().map(|metadata| metadata.len());
         let known = self.on_disk.take().filter(|known| there == Some(known.len));
         if let Some(known) = known {
-            if known.size == size && known.marks == marks {
-                self.on_disk = Some(known);
+            let marks = |lines: &[(u64, u32)]| lines.iter().map(|&(mark, _)| mark).collect();
+            let (old, new): (Vec<u64>, Vec<u64>) = (marks(&known.lines), marks(&measures));
+            if known.size == size && old == new {
+                self.on_disk = Some(OnDisk { skipped, ..known });
                 return Ok(());
             }
-            let (front, same) = overlap(&known.marks, &marks);
-            let back = known.marks.len() - front - same;
+            let (front, same) = overlap(&old, &new);
+            let back = old.len() - front - same;
             let added = lines.get(same..).unwrap_or_default();
-            let bytes = record(size, front, back, added);
+            let bytes = record(size, front, back, added, &[]);
             let len = known.len + bytes.len() as u64;
-            let live: u64 = lines.iter().map(|line| line.len() as u64 + 4).sum();
-            if len <= REWRITE_FLOOR.max(2 * live) {
-                let mut file = std::fs::OpenOptions::new().append(true).open(&path)?;
-                if let Err(error) = file.write_all(&bytes) {
-                    // What got written of a record would hide every later one.
-                    let _ = file.set_len(known.len);
-                    return Err(error);
-                }
-                self.on_disk = Some(OnDisk { len, size, marks });
+            if len <= REWRITE_FLOOR.max(2 * sum(&measures)) {
+                append(&path, &bytes, known.len)?;
+                self.on_disk = Some(OnDisk {
+                    len,
+                    size,
+                    lines: measures,
+                    skipped,
+                });
                 return Ok(());
             }
         }
@@ -726,7 +810,97 @@ impl ScreenFile {
         self.on_disk = Some(OnDisk {
             len: bytes.len() as u64,
             size,
-            marks,
+            lines: measures,
+            skipped,
+        });
+        Ok(())
+    }
+
+    /// Makes the file of `id` say what `keeper` holds at `size`, as far as the limits let it.
+    /// While the file is what was last written here, only what `change` tells of is gone
+    /// through and appended.
+    pub(crate) fn update(
+        &mut self,
+        store: &Store,
+        id: &SessionId,
+        size: (u16, u16),
+        change: &Change,
+        keeper: &Keeper,
+    ) -> io::Result<()> {
+        let Some(dir) = store.dir(id) else {
+            return Ok(());
+        };
+        let path = dir.join(SCREEN);
+        let there = std::fs::metadata(&path).ok().map(|metadata| metadata.len());
+        self.on_disk = self.on_disk.take().filter(|known| there == Some(known.len));
+        let all = || keeper.lines().map(<[u8]>::to_vec).collect();
+        let now = keeper.len();
+        // The change is one to what the file says: the counts agree, and no line of the file
+        // left from both ends.
+        let follows = |known: &OnDisk| {
+            let had = known.skipped + known.lines.len();
+            !change.whole
+                && had + change.added == now + change.front + change.back
+                && change.front.saturating_sub(known.skipped) + change.back <= known.lines.len()
+        };
+        let Some(mut known) = self.on_disk.take_if(|known| follows(known)) else {
+            return self.write(store, id, size, all());
+        };
+        let left = change.front.saturating_sub(known.skipped);
+        let skipped = known.skipped.saturating_sub(change.front);
+        known.lines.truncate(known.lines.len() - change.back);
+        known.lines.drain(..left);
+        let kept = known.lines.len();
+        for &at in &change.patched {
+            if let Some(line) = keeper.line(at)
+                && let Some(of_file) = at.checked_sub(skipped).and_then(|i| known.lines.get_mut(i))
+            {
+                *of_file = measure(line);
+            }
+        }
+        let new = (now - change.added..now).filter_map(|at| keeper.line(at));
+        known.lines.extend(new.map(measure));
+        // What is over the limit goes from the oldest.
+        let limit = limit_of(store, id, keeper.bytes() as u64);
+        let mut live = sum(&known.lines);
+        let mut over = 0;
+        for &(_, takes) in &known.lines {
+            if live <= limit {
+                break;
+            }
+            live -= u64::from(takes);
+            over += 1;
+        }
+        known.lines.drain(..over);
+        let front = left + over.min(kept);
+        let first = now - change.added + over.saturating_sub(kept);
+        let added: Vec<&[u8]> = (first..now).filter_map(|at| keeper.line(at)).collect();
+        let stayed = kept - over.min(kept);
+        let skipped = skipped + over;
+        let patched: Vec<(usize, &[u8])> = change
+            .patched
+            .iter()
+            .filter_map(|&at| {
+                let of_file = at.checked_sub(skipped).filter(|&i| i < stayed)?;
+                Some((of_file, keeper.line(at)?))
+            })
+            .collect();
+        let unchanged = front == 0 && change.back == 0 && added.is_empty() && patched.is_empty();
+        if unchanged && known.size == size {
+            self.on_disk = Some(OnDisk { skipped, ..known });
+            return Ok(());
+        }
+        let bytes = record(size, front, change.back, &added, &patched);
+        let len = known.len + bytes.len() as u64;
+        if len > REWRITE_FLOOR.max(2 * live) {
+            return self.write(store, id, size, all());
+        }
+        append(&path, &bytes, known.len)?;
+        self.on_disk = Some(OnDisk {
+            len,
+            size,
+            lines: known.lines,
+            skipped,
         });
         Ok(())
     }
@@ -736,6 +910,15 @@ impl ScreenFile {
         self.on_disk = None;
         self.write(store, id, size, Vec::new())
     }
+}
+
+/// Adds a record to the file of `len` bytes at `path`.
+fn append(path: &Path, bytes: &[u8], len: u64) -> io::Result<()> {
+    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+    file.write_all(bytes).inspect_err(|_| {
+        // What got written of a record would hide every later one.
+        let _ = file.set_len(len);
+    })
 }
 
 /// The directory on this machine that the newest of the shell's OSC 7 URLs names (`host` is
@@ -784,8 +967,6 @@ pub(crate) struct Keeping {
     /// The program ended: the record goes then.
     gone_at: Option<Instant>,
     after: Duration,
-    /// Lines of the file that the screen does not have, written in front of what it has.
-    older: Vec<Vec<u8>>,
     /// The screen may have less of the past than the file: the next write looks for where
     /// the two meet, and keeps what is before.
     seek_older: bool,
@@ -807,7 +988,6 @@ impl Keeping {
                 .ok()
                 .and_then(|millis| millis.parse().ok())
                 .map_or(WRITE_AFTER, Duration::from_millis),
-            older: Vec::new(),
             seek_older: false,
             unsaid: false,
         }
@@ -967,23 +1147,25 @@ impl Keeping {
             self.unsaid = self.store.put_request(&self.id, &self.record).is_err();
         }
         self.store.touch(&self.id);
-        let mut lines = screen.kept_lines(&mut self.keeper);
+        let mut change = screen.keep(&mut self.keeper, SCREEN_LIMIT);
         if std::mem::take(&mut self.seek_older)
-            && let Ok(Some(kept)) = self.store.screen(&self.id)
+            && let Ok(Some(mut kept)) = self.store.screen(&self.id)
         {
-            let upto = older_than(&kept.lines, &lines);
-            self.older = kept.lines;
-            self.older.truncate(upto);
+            let shown: Vec<Vec<u8>> = self.keeper.terminal_lines().map(<[u8]>::to_vec).collect();
+            kept.lines.truncate(older_than(&kept.lines, &shown));
+            self.keeper.hold(kept.lines);
+            self.keeper.trim(&mut change, SCREEN_LIMIT);
+            change.whole = true;
         }
-        if !self.older.is_empty() {
-            lines = self.older.iter().cloned().chain(lines).collect();
-        }
-        let _ = self.file.write(&self.store, &self.id, screen.size(), lines);
+        let size = screen.size();
+        let _ = self
+            .file
+            .update(&self.store, &self.id, size, &change, &self.keeper);
     }
 
     /// The person forgot the past: the file says nothing at once.
     pub(crate) fn forget(&mut self, size: (u16, u16)) {
-        self.older = Vec::new();
+        self.keeper.clear();
         self.seek_older = false;
         let _ = self.file.forget(&self.store, &self.id, size);
     }

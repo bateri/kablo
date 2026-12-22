@@ -86,6 +86,7 @@ mod text;
 #[cfg(test)]
 mod tests;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -94,7 +95,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{ClearMode, Handler, Processor, Timeout};
 
-pub use keep::Keeper;
+pub use keep::{Change, Keeper};
 pub use keys::{Key, Modes, Mods};
 pub use status::{Notice, Status};
 
@@ -223,7 +224,12 @@ pub struct Screen {
     history: usize,
     /// A forget that waits for the primary screen: a program holds the alternate one.
     forgetting: bool,
+    /// Which terminal `term` is: one built anew counts its history from nothing.
+    made: u64,
 }
+
+/// The next [`Screen::made`].
+static TERMINALS: AtomicU64 = AtomicU64::new(0);
 
 impl Screen {
     /// A blank screen of `columns` by `rows`, keeping `history` rows of scrollback. A
@@ -237,6 +243,7 @@ impl Screen {
             heard,
             history,
             forgetting: false,
+            made: TERMINALS.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -390,28 +397,41 @@ impl Screen {
         Modes::of(*self.term.mode())
     }
 
-    /// The primary screen and its history as they are kept on disk: logical lines of VT
-    /// bytes, in the order a terminal of any width is fed them. While the shell waits for input
-    /// they stop before its prompt, and the alternate screen is never in them (the header of
-    /// `keep`). `keeper` is what one look leaves to the next.
+    /// Reads the primary screen and its history as they are kept on disk into `keeper`: logical
+    /// lines of VT bytes, in the order a terminal of any width is fed them. While the shell
+    /// waits for input they stop before its prompt, and the alternate screen is never in them
+    /// (the header of `keep`). Past `limit` bytes the oldest are left out. A look reads the
+    /// rows that came since the one before and the screen's, and tells what became of the
+    /// lines; every row is read at the first look and after a clear or a change of size.
     ///
     /// Only reads: neither the screen nor [`Screen::image`] is any different afterwards.
-    pub fn kept_lines(&self, keeper: &mut Keeper) -> Vec<Vec<u8>> {
+    pub fn keep(&self, keeper: &mut Keeper, limit: usize) -> Change {
         let marks = self.tail.marks();
         keeper.learn(marks.prompts());
         let grid = self
             .term
             .hidden_primary_grid()
             .unwrap_or_else(|| self.term.grid());
-        let end = keep::end_of(grid, &keep::cut(marks.prompts()));
-        // A forget that waits for the primary screen has already forgotten the history.
-        let top = if self.forgetting {
-            0
-        } else {
-            grid.topmost_line().0
+        let of = keep::Stamp {
+            terminal: self.made,
+            epoch: grid.history_epoch(),
+            // A forget that waits for the primary screen has already forgotten the history.
+            hidden: self.forgetting,
         };
-        let full = !self.forgetting && self.history > 0 && grid.history_size() >= self.history;
-        keep::lines(grid, top, end, full, keeper)
+        keep::look(
+            grid,
+            of,
+            &keep::cut(marks.prompts()),
+            self.history,
+            limit,
+            keeper,
+        )
+    }
+
+    /// Every line [`Screen::keep`] leaves in `keeper`, with no limit.
+    pub fn kept_lines(&self, keeper: &mut Keeper) -> Vec<Vec<u8>> {
+        self.keep(keeper, usize::MAX);
+        keeper.lines().map(<[u8]>::to_vec).collect()
     }
 
     /// The directories the shell said it is in (OSC 7), one URL for each host, newest first.
@@ -450,6 +470,7 @@ impl Screen {
         // included.
         self.heard.lock().title = None;
         self.term = Self::term(&self.heard, columns, rows, self.history);
+        self.made = TERMINALS.fetch_add(1, Ordering::Relaxed);
         self.parser = Processor::new();
         self.tail = Tail::default();
         self.feed(&image);

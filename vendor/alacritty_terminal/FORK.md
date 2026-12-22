@@ -83,6 +83,16 @@ below) and with its default features, so upstream's reference tests run too.
   `--config` with the `[patch.crates-io]` the package is not part of, and the `vte` entry of
   `Cargo.lock` is the path instead of the registry).
 
+- **The grid counts what happens to its history.** `Grid::history_pushed()` is the number of
+  rows ever scrolled into the history, those that left it since included, and
+  `Grid::history_epoch()` moves when the history changes in any other way (a clear, a reset, a
+  new size or limit). kablo's relay keeps a terminal's screen on disk while it is being written
+  to, and reads only the rows that came since its last look: `history_size` stands still once
+  the history is full, and `display_offset` also moves for a region that pushes nothing into
+  the history. It only adds two numbers: the cells, the storage and every result are as they
+  were. Touches `src/grid/mod.rs`, `src/grid/resize.rs` and `src/grid/tests.rs` (all carry the
+  §4(b) notice). Test: `the_history_counts_what_scrolls_into_it`.
+
 - **The rows a scroll will recycle are asked for ahead of their turn.** With a full history
   every scroll resets the oldest row, whose cells nothing has touched for as many scrolls as
   the history has lines, so they are in memory and not in any cache, and `Row::reset` is

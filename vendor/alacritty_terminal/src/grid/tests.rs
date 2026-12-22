@@ -1,6 +1,6 @@
 // Changed from alacritty_terminal 0.26.0 (Apache License 2.0, section 4(b)):
-// a test for `Row::prefetch_for_reset` was added. Nothing else in this file differs from the
-// release; FORK.md lists the changes of the whole package.
+// tests for `Row::prefetch_for_reset` and for the counts of the history were added. Nothing
+// else in this file differs from the release; FORK.md lists the changes of the whole package.
 
 //! Tests for the Grid.
 
@@ -417,4 +417,30 @@ fn prefetching_for_a_reset_changes_nothing() {
         assert_eq!(grid.history_size(), twin.history_size());
     }
     assert_eq!(grid.history_size(), 20);
+}
+
+#[test]
+fn the_history_counts_what_scrolls_into_it() {
+    let mut grid = Grid::<Cell>::new(4, 2, 3);
+    let whole = Line(0)..Line(4);
+    grid.scroll_up(&whole, 2);
+    assert_eq!((grid.history_pushed(), grid.history_size()), (2, 2));
+    // Past the limit rows leave it, and the count goes on.
+    grid.scroll_up(&whole, 4);
+    assert_eq!((grid.history_pushed(), grid.history_size()), (6, 3));
+    // A region that starts further down keeps what it scrolls out of itself.
+    grid.scroll_up(&(Line(1)..Line(4)), 1);
+    assert_eq!(grid.history_pushed(), 6);
+    // One that stops short of the bottom does not.
+    grid.scroll_up(&(Line(0)..Line(3)), 1);
+    assert_eq!(grid.history_pushed(), 7);
+
+    assert_eq!(grid.history_epoch(), 0);
+    grid.resize(true, 4, 3);
+    assert_eq!(grid.history_epoch(), 1);
+    grid.clear_history();
+    assert_eq!(grid.history_epoch(), 2);
+    grid.update_history(1);
+    assert_eq!(grid.history_epoch(), 3);
+    assert_eq!(grid.history_pushed(), 7);
 }

@@ -358,10 +358,144 @@ fn the_file_and_the_screen_meet_where_the_screen_begins() {
     );
     // Lines that repeat meet at the last place, so that nothing is lost.
     assert_eq!(older(&["x", "y", "x", "y"], &["x", "y", "z"]), 2);
+    // A file that begins further on than the screen has nothing from before it.
+    assert_eq!(older(&["c", "d"], &["a", "b", "c", "d", "e"]), 0);
     // The colours and links of a line are not what it says.
     let kept = vec![
         b"one\r\n".to_vec(),
         b"\x1b]8;;a:1\x1b\\\x1b[31mtwo\x1b[0m\x1b]8;;\x07\r\n".to_vec(),
     ];
     assert_eq!(older_than(&kept, &lines(&["two", "three"])), 1);
+}
+
+#[test]
+fn a_file_brought_up_to_date_look_by_look_says_what_a_whole_one_would() {
+    use kablo_screen::{Keeper, Screen};
+
+    let scratch = Scratch::new("follow");
+    let mut screen = Screen::new(40, 6, 50);
+    let mut keeper = Keeper::default();
+    let mut file = ScreenFile::default();
+    // Writes what came since and compares the file with what every row says.
+    let mut write = |screen: &Screen, step: &str| {
+        let change = screen.keep(&mut keeper, SCREEN_LIMIT);
+        file.update(&scratch.store, &id("p1"), screen.size(), &change, &keeper)
+            .unwrap();
+        let mut fresh = keeper.clone();
+        fresh.read_again();
+        let whole = screen.kept_lines(&mut fresh);
+        assert_eq!(scratch.lines(), whole, "{step}");
+        change
+    };
+
+    screen.feed(b"one\r\ntwo\r\n");
+    write(&screen, "the first look");
+    screen.feed(
+        b"\x1b]133;A;bt_block=1\x07\x1b]8;;bateri://block/1\x07$ \x1b]133;B\x07make\
+          \x1b]8;;\x07\x1b]133;C\x07\r\n",
+    );
+    screen.feed("out\r\n".repeat(20).as_bytes());
+    write(&screen, "a command runs");
+    let before = scratch.bytes();
+    screen.feed(b"more\r\n");
+    write(&screen, "one row");
+    let after = scratch.bytes();
+    assert!(after.starts_with(&before), "appended");
+    assert!(after.len() - before.len() < 100, "what came and no more");
+
+    screen.feed(b"\x1b]133;D;1;bt_block=1\x07");
+    let change = write(&screen, "the command ends above the screen");
+    assert_eq!(change.patched.len(), 1);
+    assert!(scratch.bytes().starts_with(&after), "appended");
+
+    screen.feed("past the limit\r\n".repeat(80).as_bytes());
+    write(&screen, "a full history");
+    screen.feed("wraps ".repeat(30).as_bytes());
+    write(&screen, "a line that reaches the screen");
+    screen.feed(b"\r\n\x1b[?1049hfull screen\r\n");
+    write(&screen, "the alternate screen");
+    screen.feed(b"\x1b[?1049l");
+    write(&screen, "back from it");
+    screen.resize(17, 9);
+    write(&screen, "a new size");
+    screen.feed("after\r\n".repeat(3).as_bytes());
+    write(&screen, "more at the new size");
+    screen.forget_history();
+    write(&screen, "forgotten");
+    screen.feed(b"\x1b[2J\x1b[H");
+    write(&screen, "cleared");
+    // Enough appends for the file to be written anew now and then.
+    let (mut longest, mut shrank) = (0, false);
+    for n in 0..600 {
+        screen.feed(format!("{n} {}\r\n", "x".repeat(200)).as_bytes());
+        write(&screen, "one of many");
+        let len = scratch.bytes().len();
+        shrank |= len < longest;
+        longest = longest.max(len);
+    }
+    assert!(shrank, "never written anew");
+}
+
+#[test]
+fn a_file_over_its_share_grows_again_when_there_is_room() {
+    use kablo_screen::{Keeper, Screen};
+
+    let scratch = Scratch::new("skip");
+    // Eight others whose files take the whole total.
+    let others = |len: u64| {
+        for n in 2..10 {
+            let dir = scratch.store.ensure(&id(&format!("p{n}"))).unwrap();
+            let file = std::fs::File::create(dir.join(SCREEN)).unwrap();
+            file.set_len(len).unwrap();
+        }
+    };
+    others(TOTAL_LIMIT / 8);
+    let share = usize::try_from(TOTAL_LIMIT / 9).unwrap();
+    let mut screen = Screen::new(200, 6, 40_000);
+    let mut keeper = Keeper::default();
+    let mut file = ScreenFile::default();
+    let mut write = |screen: &Screen| {
+        let change = screen.keep(&mut keeper, SCREEN_LIMIT);
+        file.update(&scratch.store, &id("p1"), screen.size(), &change, &keeper)
+            .unwrap();
+    };
+    let row = format!("{}\r\n", "x".repeat(190));
+    screen.feed(row.repeat(38_000).as_bytes());
+    write(&screen);
+    let taken = |lines: Vec<Vec<u8>>| lines.iter().map(|line| line.len() + 4).sum::<usize>();
+    assert!(taken(scratch.lines()) <= share);
+    for n in 0..50 {
+        screen.feed(format!("{n}\r\n").as_bytes());
+        write(&screen);
+        assert!(taken(scratch.lines()) <= share);
+    }
+    assert_eq!(scratch.lines().last(), Some(&b"49\r\n".to_vec()));
+    // The others are gone: the next whole write has all of the lines again.
+    others(0);
+    for _ in 0..12 {
+        screen.feed(row.repeat(2_000).as_bytes());
+        write(&screen);
+    }
+    assert!(taken(scratch.lines()) > share);
+    assert!(taken(scratch.lines()) <= SCREEN_LIMIT);
+}
+
+#[test]
+fn a_line_over_the_limit_does_not_take_the_file_past_it() {
+    use kablo_screen::{Keeper, Screen};
+
+    let scratch = Scratch::new("giant");
+    let mut screen = Screen::new(120, 24, 100_000);
+    let mut keeper = Keeper::default();
+    let mut file = ScreenFile::default();
+    let mut write = |screen: &Screen| {
+        let change = screen.keep(&mut keeper, SCREEN_LIMIT);
+        file.update(&scratch.store, &id("p1"), screen.size(), &change, &keeper)
+            .unwrap();
+    };
+    screen.feed(b"before\r\n");
+    write(&screen);
+    screen.feed("y".repeat(SCREEN_LIMIT + SCREEN_LIMIT / 8).as_bytes());
+    write(&screen);
+    assert!(scratch.bytes().len() <= SCREEN_LIMIT + 100);
 }

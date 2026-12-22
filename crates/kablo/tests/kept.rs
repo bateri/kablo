@@ -322,6 +322,21 @@ fn stopped_with(how: libc::c_int) {
 }
 
 #[test]
+fn a_terminal_that_lost_its_keeper_is_written_when_its_shell_ends() {
+    // As at a shutdown that takes them before the relay is told to stop.
+    let mut env = Env::new();
+    let (id, mut conn) = kept_shell(&mut env, "orphan");
+    run(&mut conn, "echo last-$((6*7))\n", "last-42\r\n");
+    let [keeper, relay, shell] = processes_of(&env, &mut conn, &id);
+    assert!(!screen_text(&env, &id).contains("last-42"), "written early");
+    signal(keeper, libc::SIGKILL);
+    wait("the keeper to end", || !alive(keeper));
+    signal(shell, libc::SIGKILL);
+    wait_for_line(&env, &id, "last-42");
+    wait("the relay to end", || !alive(relay));
+}
+
+#[test]
 fn a_kill_loses_only_what_came_after_the_last_write() {
     let mut env = env();
     let (id, mut conn) = kept_shell(&mut env, "killed");

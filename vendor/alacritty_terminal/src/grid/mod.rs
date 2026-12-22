@@ -1,7 +1,8 @@
 // Changed from alacritty_terminal 0.26.0 (Apache License 2.0, section 4(b)):
 // `Grid::scroll_up` asks for the rows it will recycle soon to be brought into the cache
-// (`Row::prefetch_for_reset`). Nothing else in this file differs from the release; FORK.md
-// lists the changes of the whole package.
+// (`Row::prefetch_for_reset`), and the grid counts what happens to its history
+// (`history_pushed`, `history_epoch`). Nothing else in this file differs from the release;
+// FORK.md lists the changes of the whole package.
 
 //! A specialized 2D grid implementation optimized for use in a terminal.
 
@@ -143,6 +144,14 @@ pub struct Grid<T> {
 
     /// Maximum number of lines in history.
     max_scroll_limit: usize,
+
+    /// Rows ever scrolled into the history, those that left it since included.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    history_pushed: u64,
+
+    /// Times the history was changed some other way: cleared, cut or reflowed.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    history_epoch: u64,
 }
 
 impl<T: GridCell + Default + PartialEq> Grid<T> {
@@ -155,6 +164,8 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             cursor: Cursor::default(),
             lines,
             columns,
+            history_pushed: 0,
+            history_epoch: 0,
         }
     }
 
@@ -166,6 +177,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         }
         self.display_offset = min(self.display_offset, history_size);
         self.max_scroll_limit = history_size;
+        self.history_epoch += 1;
     }
 
     pub fn scroll_display(&mut self, scroll: Scroll) {
@@ -278,6 +290,8 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
 
         // Only rotate the entire history if the active region starts at the top.
         if region.start == 0 {
+            self.history_pushed += positions as u64;
+
             // Create scrollback for the new lines.
             self.increase_scroll_limit(positions);
 
@@ -411,6 +425,8 @@ impl<T> Grid<T> {
 
         // Reset display offset.
         self.display_offset = 0;
+
+        self.history_epoch += 1;
     }
 
     /// This is used only for initializing after loading ref-tests.
@@ -456,6 +472,20 @@ impl<T> Grid<T> {
     #[inline]
     pub fn display_offset(&self) -> usize {
         self.display_offset
+    }
+
+    /// Rows ever scrolled into the history. While `history_epoch` stands still, the rows of
+    /// the history are the last `history_size` of these, and none of them has changed.
+    #[inline]
+    pub fn history_pushed(&self) -> u64 {
+        self.history_pushed
+    }
+
+    /// Moves when the history changed otherwise than by rows scrolling into it: a clear, a
+    /// reset, a new size or a new limit.
+    #[inline]
+    pub fn history_epoch(&self) -> u64 {
+        self.history_epoch
     }
 
     #[inline]

@@ -883,6 +883,11 @@ impl Relay {
                 // yet taken is the last thing this relay does for it.
                 self.flush_input();
                 if self.leaving_for_good() {
+                    // The keeper is gone and nobody ended the terminal: a shutdown takes the
+                    // keeper and the shell before the signal that stops this relay comes.
+                    if self.is_orphaned() {
+                        self.write_kept();
+                    }
                     self.forget_label();
                     self.forget_marks();
                 } else {

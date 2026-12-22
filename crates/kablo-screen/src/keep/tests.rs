@@ -15,8 +15,14 @@ fn fed(cols: u16, bytes: &[u8]) -> Screen {
 /// Everything up to and including the cursor's row.
 fn snapshot_with(screen: &Screen, keeper: &mut Keeper) -> Vec<u8> {
     let grid = screen.term.grid();
-    let end = grid.cursor.point.line.0 + 1;
-    lines(grid, grid.topmost_line().0, end, false, keeper).concat()
+    let of = Stamp {
+        terminal: 0,
+        epoch: 0,
+        hidden: false,
+    };
+    keeper.read_again();
+    look(grid, of, &Cut::ThroughCursor, 0, usize::MAX, keeper);
+    keeper.lines().collect::<Vec<_>>().concat()
 }
 
 /// [`snapshot_with`], no block resolved.
@@ -517,4 +523,249 @@ fn nothing_but_the_primary_screens_text_is_in_what_is_kept() {
     );
     let text = String::from_utf8(screen.kept_lines(&mut Keeper::default()).concat()).unwrap();
     assert_eq!(text, "shown\r\n");
+}
+
+// Looks that follow one another: each reads what came since the one before.
+
+/// The lines of a look that reads every row again, knowing what `keeper` knows of blocks.
+fn from_nothing(screen: &Screen, keeper: &Keeper, limit: usize) -> Vec<Vec<u8>> {
+    let mut fresh = keeper.clone();
+    fresh.read_again();
+    screen.keep(&mut fresh, limit);
+    fresh.lines().map(<[u8]>::to_vec).collect()
+}
+
+/// Brings `copy` to what `keeper` holds by what `change` says of it.
+fn follow(copy: &mut Vec<Vec<u8>>, change: &Change, keeper: &Keeper) {
+    let line = |at: usize| keeper.line(at).expect("a line").to_vec();
+    if change.whole {
+        *copy = keeper.lines().map(<[u8]>::to_vec).collect();
+        return;
+    }
+    copy.drain(..change.front);
+    copy.truncate(copy.len() - change.back);
+    for &at in &change.patched {
+        copy[at] = line(at);
+    }
+    copy.extend((keeper.len() - change.added..keeper.len()).map(line));
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        // xorshift64
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % sides
+    }
+}
+
+/// What a program might write next, `block` being the shell's newest.
+fn something(dice: &mut Dice, block: &mut u32) -> String {
+    let text = |dice: &mut Dice| -> String {
+        let words = [
+            "a", "bb ", " ", "漢", "e\u{301}", "\x1b[31m", "\x1b[0m", "\x1b[44m",
+        ];
+        (0..dice.roll(30))
+            .map(|_| words[dice.roll(words.len() as u64) as usize])
+            .collect()
+    };
+    match dice.roll(20) {
+        0..=4 => (0..1 + dice.roll(12))
+            .map(|_| format!("{}\r\n", text(dice)))
+            .collect(),
+        5 => text(dice),
+        6 => {
+            *block += 1;
+            format!(
+                "\r\n\x1b]133;A;bt_block={block}\x07\x1b]8;;bateri://block/{block}\x07$ \x1b]133;B\x07{}",
+                text(dice)
+            )
+        }
+        7 => format!("\x1b]8;;\x07\x1b]133;C\x07\r\n{}\r\n", text(dice)),
+        8 => format!("\x1b]133;D;{};bt_block={block}\x07", dice.roll(2)),
+        9 => format!("\x1b[{}A\r\x1b[{}K", 1 + dice.roll(6), dice.roll(3)),
+        10 => format!(
+            "\x1b[{};{}H{}",
+            1 + dice.roll(6),
+            1 + dice.roll(20),
+            text(dice)
+        ),
+        11 => format!("\x1b[{}J", [0, 1, 2, 2, 3][dice.roll(5) as usize]),
+        12 => "\r\n".repeat(1 + dice.roll(10) as usize),
+        13 => format!(
+            "\x1b[?1049h{}\r\n{}{}",
+            text(dice),
+            text(dice),
+            if dice.roll(3) == 0 { "" } else { "\x1b[?1049l" }
+        ),
+        14 => "\x1b[?1049l".to_owned(),
+        15 => format!(
+            "\x1b[{};{}r\x1b[{};1H\n\n{}\n\x1b[r",
+            1 + dice.roll(3),
+            4 + dice.roll(3),
+            4 + dice.roll(3),
+            text(dice)
+        ),
+        16 => "\x1b[2M\x1b[1L\x1bM".to_owned(),
+        17 if dice.roll(8) == 0 => "\x1bc".to_owned(),
+        _ => format!("{}\r\n", "long ".repeat(dice.roll(30) as usize)),
+    }
+}
+
+#[test]
+fn a_look_after_another_leaves_what_a_look_from_nothing_does() {
+    for seed in 1..=120 {
+        let mut dice = Dice(u64::wrapping_mul(seed, 0x9e37_79b9_7f4a_7c15));
+        let history = [0, 3, 9, 40, 400][dice.roll(5) as usize];
+        let mut screen = Screen::new(20, 6, history);
+        let mut keeper = Keeper::default();
+        let mut copy = Vec::new();
+        let mut block = 0;
+        for step in 0..150 {
+            match dice.roll(24) {
+                0 => screen.resize(10 + dice.roll(20) as u16, 3 + dice.roll(8) as u16),
+                1 => screen.forget_history(),
+                2 if dice.roll(3) == 0 => drop(screen.image()),
+                3 if dice.roll(3) == 0 => {
+                    // Lines from before what the terminal has; whoever follows takes all anew.
+                    keeper.hold(vec![b"older\r\n".to_vec(); dice.roll(4) as usize]);
+                    copy = keeper.lines().map(<[u8]>::to_vec).collect();
+                }
+                _ => screen.feed(something(&mut dice, &mut block).as_bytes()),
+            }
+            if dice.roll(3) == 0 {
+                continue;
+            }
+            let change = screen.keep(&mut keeper, usize::MAX);
+            follow(&mut copy, &change, &keeper);
+            let lines: Vec<Vec<u8>> = keeper.lines().map(<[u8]>::to_vec).collect();
+            let shown = |lines: &[Vec<u8>]| String::from_utf8_lossy(&lines.concat()).into_owned();
+            assert_eq!(
+                shown(&copy),
+                shown(&lines),
+                "seed {seed} step {step}: what the change told"
+            );
+            assert_eq!(
+                shown(&lines),
+                shown(&from_nothing(&screen, &keeper, usize::MAX)),
+                "seed {seed} step {step}: history {history}"
+            );
+        }
+    }
+}
+
+#[test]
+fn under_a_limit_the_lines_are_the_newest_that_fit() {
+    for seed in 1..=20 {
+        let mut dice = Dice(u64::wrapping_mul(seed, 0x2545_f491_4f6c_dd1d));
+        let mut screen = Screen::new(20, 6, 200);
+        let mut keeper = Keeper::default();
+        let mut copy = Vec::new();
+        let mut block = 0;
+        let limit = 4096;
+        for step in 0..200 {
+            screen.feed(something(&mut dice, &mut block).as_bytes());
+            let change = screen.keep(&mut keeper, limit);
+            follow(&mut copy, &change, &keeper);
+            let lines: Vec<Vec<u8>> = keeper.lines().map(<[u8]>::to_vec).collect();
+            assert_eq!(copy, lines, "seed {seed} step {step}");
+            assert!(keeper.bytes() <= limit, "seed {seed} step {step}");
+            let all = from_nothing(&screen, &keeper, usize::MAX);
+            assert!(all.ends_with(&lines), "seed {seed} step {step}");
+        }
+    }
+}
+
+#[test]
+fn a_look_reads_only_what_came_since_the_one_before() {
+    for history in [1_000, 100_000] {
+        let mut screen = Screen::new(80, 24, history);
+        let mut keeper = Keeper::default();
+        screen.feed(b"\x1b]133;C\x07");
+        screen.feed("row\r\n".repeat(history + 100).as_bytes());
+        screen.keep(&mut keeper, usize::MAX);
+        assert!(keeper.rows_read() >= history, "{}", keeper.rows_read());
+        screen.feed(b"one more\r\n");
+        let change = screen.keep(&mut keeper, usize::MAX);
+        // The screen, the row that left it, and the blank one the cursor is on.
+        assert!(keeper.rows_read() <= 24 + 1, "{}", keeper.rows_read());
+        assert_eq!(
+            (change.whole, change.front, change.back, change.added),
+            (false, 1, 0, 1)
+        );
+        screen.feed("more\r\n".repeat(300).as_bytes());
+        screen.keep(&mut keeper, usize::MAX);
+        assert!(keeper.rows_read() <= 24 + 300, "{}", keeper.rows_read());
+        // Empty rows at the end are looked through once.
+        screen.feed("\r\n".repeat(500).as_bytes());
+        screen.keep(&mut keeper, usize::MAX);
+        screen.feed(b"\r\n");
+        screen.keep(&mut keeper, usize::MAX);
+        assert!(keeper.rows_read() <= 24 + 2, "{}", keeper.rows_read());
+    }
+}
+
+#[test]
+fn a_block_that_ends_long_after_its_prompt_left_the_screen_changes_that_line_alone() {
+    let mut screen = Screen::new(40, 6, 1000);
+    let mut keeper = Keeper::default();
+    screen.feed(format!("{}make\x1b]133;C\x07\r\n", prompt(1)).as_bytes());
+    screen.feed("out\r\n".repeat(200).as_bytes());
+    let change = screen.keep(&mut keeper, usize::MAX);
+    assert!(change.whole);
+    assert_eq!(keeper.line(0), Some(&b"$ make\r\n"[..]));
+    screen.feed(b"\x1b]133;D;0;bt_block=1\x07");
+    let change = screen.keep(&mut keeper, usize::MAX);
+    assert_eq!(change.patched, [0]);
+    assert_eq!((change.front, change.back, change.added), (0, 0, 0));
+    assert!(keeper.rows_read() <= 6 + 1, "{}", keeper.rows_read());
+    assert_eq!(
+        keeper.line(0),
+        Some(&b"\x1b]8;;bateri://sblock/1.success\x07$ \x1b]8;;\x07make\r\n"[..])
+    );
+}
+
+#[test]
+fn what_is_being_typed_is_never_kept_however_long_it_is() {
+    let mut screen = Screen::new(80, 24, 10_000);
+    let mut keeper = Keeper::default();
+    // The link of a prompt stays open while its command is typed.
+    screen.feed(
+        b"out\r\n\x1b]133;A;bt_block=1\x07\x1b]8;;bateri://block/1\x07$ \x1b]133;B\x07cat <<END\r\n",
+    );
+    for typed in [5, 700, 3] {
+        screen.feed("> secret\r\n".repeat(typed).as_bytes());
+        screen.keep(&mut keeper, usize::MAX);
+        let lines: Vec<&[u8]> = keeper.lines().collect();
+        assert_eq!(lines, [&b"out\r\n"[..]]);
+    }
+}
+
+#[test]
+fn lines_from_before_stay_until_as_many_rows_follow_them() {
+    let mut screen = Screen::new(20, 4, 20);
+    let mut keeper = Keeper::default();
+    keeper.hold(
+        (0..10)
+            .map(|n| format!("old {n}\r\n").into_bytes())
+            .collect(),
+    );
+    let text = |screen: &Screen, keeper: &mut Keeper| {
+        screen.keep(keeper, usize::MAX);
+        String::from_utf8(keeper.lines().collect::<Vec<_>>().concat()).unwrap()
+    };
+    screen.feed("new\r\n".repeat(5).as_bytes());
+    assert!(text(&screen, &mut keeper).starts_with("old 0\r\n"));
+    screen.feed("new\r\n".repeat(12).as_bytes());
+    let kept = text(&screen, &mut keeper);
+    assert!(
+        !kept.contains("old 0") && kept.contains("old 9"),
+        "{kept:?}"
+    );
+    screen.feed("new\r\n".repeat(30).as_bytes());
+    let kept = text(&screen, &mut keeper);
+    assert!(!kept.contains("old"), "{kept:?}");
 }

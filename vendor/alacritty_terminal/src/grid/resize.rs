@@ -1,3 +1,7 @@
+// Changed from alacritty_terminal 0.26.0 (Apache License 2.0, section 4(b)):
+// `Grid::resize` moves `history_epoch`. Nothing else in this file differs from the release;
+// FORK.md lists the changes of the whole package.
+
 //! Grid resize and reflow.
 
 use std::cmp::{Ordering, max, min};
@@ -16,6 +20,8 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         T: ResetDiscriminant<D>,
         D: PartialEq,
     {
+        self.history_epoch += 1;
+
         // Use empty template cell for resetting cells due to resize.
         let template = mem::take(&mut self.cursor.template);
 

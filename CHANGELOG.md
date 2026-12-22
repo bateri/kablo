@@ -35,6 +35,7 @@ section is not released.
 
 - **`kablo-proto`: `Message::Forget` is now `Message::Forget { memory_only }`,** and there is a new message, `keep`. Forgetting with `memory_only: false` also empties what is kept on disk.
 - **`kablo-proto`: starting a sleeping terminal.** `Message::Attached` has a new field, `revived`, and there are `View::revive`, `State::SLEEPING` and `ErrorCode::REVIVE_FAILED`. An app that lists terminals sees the sleeping ones only with this version of the library.
+- **`kablo-screen`: the kept screen is read as it grows.** `Screen::keep` reads the rows that came since the look before and tells what became of the lines (`Change`), so writing a long history costs no more than writing a short one. The `alacritty_terminal` fork counts its history for it (`Grid::history_pushed`, `Grid::history_epoch`).
 
 ### Fixed
 
