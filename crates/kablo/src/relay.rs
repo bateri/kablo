@@ -4332,8 +4332,10 @@ mod tests {
         assert!(relay.clients[0].asked.is_none());
         relay.error(0, ErrorCode::BAD_REQUEST, "not for it");
         assert!(relay.clients[0].out.is_empty());
-        // It closes and comes back on another connection: the seat goes with this one.
-        drop(far);
+        // It closes and comes back on another connection: the seat goes with this one. Shut down
+        // and not dropped: a program another test starts just then has a copy until its `exec`.
+        // Its own direction only: the relay has shut the other, and macOS refuses to do it twice.
+        far.shutdown(std::net::Shutdown::Write).unwrap();
         relay.client_readable(0);
         relay.drive(0);
         assert!(relay.clients[0].dead);
