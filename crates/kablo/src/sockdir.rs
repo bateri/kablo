@@ -255,6 +255,9 @@ pub struct LeftScreen {
     pub last_reply: u64,
     /// The screen as bytes that build it, without the shell's marks.
     pub bytes: Vec<u8>,
+    /// Left of a terminal that is started again, not by a relay that is replaced: the new
+    /// relay's journal is empty and its stream begins at `offset`.
+    pub revived: bool,
 }
 
 /// The file a relay that is replaced leaves its screen in, beside its marks ([`marks_path`]):
@@ -277,8 +280,9 @@ pub fn write_screen(dir: &Path, id: &SessionId, left: &LeftScreen) -> io::Result
             "the screen is more than a file of one holds",
         ));
     }
+    let revived = if left.revived { " revived" } else { "" };
     let mut bytes = format!(
-        "{SCREEN_MAGIC} {} {} {} {} {} {}\n",
+        "{SCREEN_MAGIC} {} {} {} {} {} {}{revived}\n",
         left.offset,
         left.columns,
         left.rows,
@@ -324,6 +328,11 @@ pub fn take_screen(dir: &Path, id: &SessionId) -> Option<LeftScreen> {
     let length: usize = fields.next()?.parse().ok()?;
     let screen = bytes.get(end + 1..)?;
     let sized = (1..=MAX_COLS).contains(&columns) && (1..=MAX_ROWS).contains(&rows);
+    let revived = match fields.next() {
+        None => false,
+        Some("revived") => true,
+        Some(_) => return None,
+    };
     if fields.next().is_some() || !sized || length > SCREEN_LIMIT || screen.len() != length {
         return None;
     }
@@ -334,6 +343,7 @@ pub fn take_screen(dir: &Path, id: &SessionId) -> Option<LeftScreen> {
         forgetting,
         last_reply,
         bytes: screen.to_vec(),
+        revived,
     })
 }
 
@@ -463,6 +473,7 @@ mod tests {
             forgetting: true,
             last_reply: 7,
             bytes: bytes.to_vec(),
+            revived: false,
         }
     }
 
@@ -482,6 +493,14 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(take_screen(&dir, &id), Some(screen));
         assert_eq!(take_screen(&dir, &id), None, "taken");
+        // The screen of a terminal that is started again says so.
+        let again = LeftScreen {
+            offset: 1 << 40,
+            revived: true,
+            ..left(b"rows")
+        };
+        write_screen(&dir, &id, &again).unwrap();
+        assert_eq!(take_screen(&dir, &id), Some(again));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

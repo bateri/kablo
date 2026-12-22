@@ -38,6 +38,7 @@ use kablo_proto::v1::{
 };
 
 use crate::cli::usage_error;
+use crate::kept::Store;
 use crate::link::Link;
 use crate::listing::printable;
 use crate::origin::{self, Candidate, Origin};
@@ -1113,9 +1114,24 @@ pub fn end(args: &[OsString], err: &mut dyn Write) -> u8 {
     }
 }
 
+/// Ends the terminal `target` when it is one that is kept and does not run: its record goes,
+/// and it cannot be started again. `false` when `target` is no such terminal.
+fn end_asleep(target: &str) -> bool {
+    let (Ok(dir), Ok(id), Some(store)) =
+        (sockdir::socket_dir(), SessionId::new(target), Store::open())
+    else {
+        return false;
+    };
+    store.end_sleeping(&dir, &id)
+}
+
 /// Hangs up on the program of the session `target` (an id or a label), or kills it with `force`,
 /// and waits for it to end.
 pub fn end_session(target: &str, force: bool, err: &mut dyn Write) -> u8 {
+    // A terminal that sleeps has only what is kept of it to end.
+    if end_asleep(target) {
+        return 0;
+    }
     let aim = match aim(Some(target), "kablo end ID", Family::Quick, err) {
         Ok(aim) => aim,
         Err(status) => return status,

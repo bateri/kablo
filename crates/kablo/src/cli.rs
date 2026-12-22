@@ -11,6 +11,7 @@ use kablo_proto::v1::{
     MAX_COLS, MAX_HISTORY, MAX_LABEL, MAX_ROWS, MAX_WAIT_FOR_CLIENT, NewSession, Size,
 };
 
+use crate::kept::Store;
 use crate::{
     bridge, command, drive, inner, journal, launch, listing, relay, scan, sockdir, sys, upgrade,
     warden,
@@ -336,13 +337,16 @@ pub fn list(json: bool, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let Some(dir) = directory(err) else {
         return 1;
     };
-    let statuses = match scan::Scan::start(&dir, scan::WAIT) {
+    let mut statuses = match scan::Scan::start(&dir, scan::WAIT) {
         Ok(scan) => scan.run(),
         Err(e) => {
             let _ = writeln!(err, "kablo: {e}");
             return 1;
         }
     };
+    if let Some(store) = Store::open() {
+        statuses.extend(store.sleeping(&dir, &statuses));
+    }
     let text = if json {
         listing::json(&statuses)
     } else {

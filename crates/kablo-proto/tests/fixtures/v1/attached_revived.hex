@@ -1,0 +1,8 @@
+# attached: the terminal was started again, and the stream begins far past what was asked for
+81                       # kind 0x81: attached
+00                       # channel 0: terminal session
+04                       # session id length 4
+00 00 00 09              # payload length 9
+77 6f 72 6b              # session id "work"
+00 00 01 00 00 00 00 00  # offset 2^40
+03                       # flags: truncated, started again

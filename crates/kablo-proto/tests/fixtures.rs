@@ -68,6 +68,14 @@ fn with<T>(mut value: T, edit: impl FnOnce(&mut T)) -> T {
     value
 }
 
+/// A terminal that is kept and does not run.
+fn sleeping_work() -> Status {
+    with(Status::new(id("work")), |s| {
+        s.state = State::SLEEPING;
+        s.cwd = Some(b"/home/u/src".to_vec());
+    })
+}
+
 fn running_work() -> Status {
     with(Status::new(id("work")), |s| {
         s.pid = 4242;
@@ -373,6 +381,7 @@ fn messages() -> Vec<(&'static str, Packet)> {
                 offset: 0x1000,
                 truncated: false,
                 answered: 0,
+                revived: false,
             }),
         ),
         (
@@ -381,6 +390,7 @@ fn messages() -> Vec<(&'static str, Packet)> {
                 offset: 0x2000,
                 truncated: true,
                 answered: 0,
+                revived: false,
             }),
         ),
         (
@@ -389,6 +399,7 @@ fn messages() -> Vec<(&'static str, Packet)> {
                 offset: 0x3000,
                 truncated: false,
                 answered: 0x2000,
+                revived: false,
             }),
         ),
         (
@@ -450,6 +461,48 @@ fn messages() -> Vec<(&'static str, Packet)> {
                 code: v1::ErrorCode::TAKEN,
                 text: "MacBook".into(),
             }),
+        ),
+        (
+            "error_revive_failed",
+            work(Message::Error {
+                code: v1::ErrorCode::REVIVE_FAILED,
+                text: "no shel".into(),
+            }),
+        ),
+        (
+            "attached_revived",
+            work(Message::Attached {
+                offset: 1 << 40,
+                truncated: true,
+                answered: 0,
+                revived: true,
+            }),
+        ),
+        (
+            "attach_view_revive",
+            work(Message::Attach {
+                offset: 0x1000,
+                view: Some(with(
+                    View::new(Size {
+                        cols: 120,
+                        rows: 40,
+                        xpixel: 960,
+                        ypixel: 800,
+                    }),
+                    |view| view.revive = true,
+                )),
+            }),
+        ),
+        (
+            "status_reply_sleeping",
+            work(Message::StatusReply(sleeping_work())),
+        ),
+        (
+            "list_reply_sleeping",
+            Packet::connection(Message::ListReply(vec![
+                with(Status::new(id("build-1")), |s| s.pid = 4300),
+                sleeping_work(),
+            ])),
         ),
         (
             "pong",
@@ -1245,7 +1298,7 @@ fn a_reader_ignores_what_a_later_version_adds() {
         kind::ATTACHED,
         0,
         "work",
-        &[0, 0, 0, 0, 0, 0, 0x20, 0, 0b1111_1110, 7],
+        &[0, 0, 0, 0, 0, 0, 0x20, 0, 0b1111_1100, 7],
     ));
     let mut reader = stream.as_slice();
     assert_eq!(
@@ -1261,7 +1314,8 @@ fn a_reader_ignores_what_a_later_version_adds() {
         Some(work(Message::Attached {
             offset: 0x2000,
             truncated: false,
-            answered: 0
+            answered: 0,
+            revived: false
         }))
     );
 
@@ -1725,6 +1779,7 @@ fn an_attached_is_the_one_it_always_was_unless_it_carries_a_whole_answered_offse
             offset: 0x1000,
             truncated: true,
             answered,
+            revived: false,
         })
     };
     // The offset and the flags, as the first servers sent them.
@@ -1765,31 +1820,33 @@ fn an_attached_is_the_one_it_always_was_unless_it_carries_a_whole_answered_offse
 }
 
 #[test]
-fn the_five_bits_of_a_views_flags_are_each_their_own() {
+fn the_bits_of_a_views_flags_are_each_their_own() {
     let size = Size {
         cols: 80,
         rows: 24,
         xpixel: 0,
         ypixel: 0,
     };
-    let view = |picture, picture_if_answered, keep, take, every_byte| {
+    let view = |picture, picture_if_answered, keep, take, every_byte, revive| {
         let mut view = viewing(size, picture, picture_if_answered);
         view.keep_after_end = keep;
         view.take = take;
         view.every_byte = every_byte;
+        view.revive = revive;
         view
     };
-    for flags in 0u8..32 {
-        let (picture, if_answered, keep, take, every_byte) = (
+    for flags in 0u8..64 {
+        let (picture, if_answered, keep, take, every_byte, revive) = (
             flags & 1 != 0,
             flags & 2 != 0,
             flags & 4 != 0,
             flags & 8 != 0,
             flags & 16 != 0,
+            flags & 32 != 0,
         );
         let packet = work(Message::Attach {
             offset: 0,
-            view: Some(view(picture, if_answered, keep, take, every_byte)),
+            view: Some(view(picture, if_answered, keep, take, every_byte, revive)),
         });
         let frame = packet.to_frame().unwrap();
         assert_eq!(frame.payload.last(), Some(&flags));
@@ -1797,13 +1854,13 @@ fn the_five_bits_of_a_views_flags_are_each_their_own() {
     }
     // The bits it does not define are not its business.
     let mut payload = vec![0; 8];
-    payload.extend([0, 80, 0, 24, 0, 0, 0, 0, 0b1110_0000]);
+    payload.extend([0, 80, 0, 24, 0, 0, 0, 0, 0b1100_0000]);
     let bytes = raw(kind::ATTACH, 0, "work", &payload);
     assert_eq!(
         read_packet(&mut bytes.as_slice()).unwrap(),
         Some(work(Message::Attach {
             offset: 0,
-            view: Some(view(false, false, false, false, false))
+            view: Some(view(false, false, false, false, false, false))
         }))
     );
 }

@@ -16,8 +16,9 @@
 //!                plus one (0: nobody keeps track)
 //!  48   floor    u64: the offset a client was told it may not go back past (0: none),
 //!                see below
-//!  56   reserved up to 64
-//!  64   the ring: byte `n` of the stream is at `64 + n % capacity`
+//!  56   base     u64: the offset of the ring's first byte ever (0: the session's start),
+//!                see below
+//!  64   the ring: byte `n` of the stream is at `64 + (n - base) % capacity`
 //! ```
 //!
 //! The stream's offset of a byte is its count since the session began, so an
@@ -25,6 +26,12 @@
 //! says "I have everything below N" is understood by whichever relay serves
 //! it. `total` lives in the mapping and not in a process, which is what lets a
 //! relay die and the next one go on from the same number.
+//!
+//! A terminal that was kept on disk and is started again has a new journal and a stream that
+//! goes on far past the old one: `base` says where this journal's stream begins, so that an
+//! offset a client still holds from before is behind the ring and names no byte of it. Every
+//! offset this type gives or takes is the stream's, base included; `total` in the header
+//! counts the ring's own bytes.
 //!
 //! **One writer at a time**, handed over by the owner protocol of the inner
 //! wire. The writer fills the ring and only then publishes the new `total`
@@ -69,6 +76,7 @@ const OFFSET_TOTAL: usize = 24;
 const OFFSET_HISTORY: usize = 32;
 const OFFSET_ANSWERED: usize = 40;
 const OFFSET_FLOOR: usize = 48;
+const OFFSET_BASE: usize = 56;
 
 /// The smallest ring a session may ask for.
 pub const MIN_CAPACITY: u64 = 16 * 1024;
@@ -214,14 +222,20 @@ impl Journal {
     /// `None` for a journal that does not keep track (one an older warden made),
     /// of which nothing is answered late.
     pub fn answered(&self) -> Option<u64> {
-        self.answered_cell().load(Ordering::Acquire).checked_sub(1)
+        let stored = self
+            .answered_cell()
+            .load(Ordering::Acquire)
+            .checked_sub(1)?;
+        Some(stored.saturating_add(self.origin()))
     }
 
     /// Records that the questions up to `offset` are answered (the single writer
     /// that reads the terminal).
     pub fn set_answered(&self, offset: u64) {
-        self.answered_cell()
-            .store(offset.saturating_add(1), Ordering::Release);
+        self.answered_cell().store(
+            offset.saturating_sub(self.origin()).saturating_add(1),
+            Ordering::Release,
+        );
     }
 
     /// Makes the journal one that keeps no track of answers, as one an older
@@ -244,15 +258,36 @@ impl Journal {
         }
     }
 
+    /// The offset this journal's stream begins at: 0, or where a terminal that was started
+    /// again goes on from.
+    pub fn origin(&self) -> u64 {
+        self.base_cell().load(Ordering::Acquire)
+    }
+
+    /// Begins the stream at `offset`: every byte the journal holds, and every one after, is
+    /// named from there. Only once, and before anybody was told an offset of this journal;
+    /// `false`, and nothing changes, of one that begins further on already. What a new keeper
+    /// read of the terminal before its first relay took over is part of the stream.
+    pub fn start_at(&self, offset: u64) -> bool {
+        if self.origin() != 0 {
+            return false;
+        }
+        self.base_cell().store(offset, Ordering::Release);
+        true
+    }
+
     /// How many bytes the program has written so far: the offset the next
     /// byte will have.
     pub fn total(&self) -> u64 {
-        self.total_cell().load(Ordering::Acquire)
+        self.origin()
+            .saturating_add(self.total_cell().load(Ordering::Acquire))
     }
 
     /// The oldest offset the ring still holds: the bytes before it were written over.
     pub fn ring_from(&self) -> u64 {
-        self.total().saturating_sub(self.capacity)
+        self.total()
+            .saturating_sub(self.capacity)
+            .max(self.origin())
     }
 
     /// The oldest offset a client is given without a picture: the ring's start, or the
@@ -265,15 +300,18 @@ impl Journal {
 
     /// The offset the past was last forgotten at (0: it never was).
     pub fn floor(&self) -> u64 {
-        self.floor_cell().load(Ordering::Acquire)
+        match self.floor_cell().load(Ordering::Acquire) {
+            0 => 0,
+            stored => stored.saturating_add(self.origin()),
+        }
     }
 
     /// Forgets the past before `offset`: from now on [`Journal::retained_from`] is no
     /// earlier. A floor only moves forward, and not past what has been written (the single
     /// writer).
     pub fn set_floor(&self, offset: u64) {
-        let offset = offset.min(self.total());
-        if offset > self.floor() {
+        let offset = offset.min(self.total()).saturating_sub(self.origin());
+        if offset > self.floor_cell().load(Ordering::Acquire) {
             self.floor_cell().store(offset, Ordering::Release);
         }
     }
@@ -338,14 +376,16 @@ impl Journal {
     /// or overwritten while they were being copied.
     pub fn copy_out(&self, offset: u64, out: &mut [u8]) -> Option<usize> {
         let total = self.total();
-        if offset > total || offset < total.saturating_sub(self.capacity) {
+        if offset > total || offset < self.ring_from() {
             return None;
         }
+        // Where the byte is in the ring is counted from this journal's first.
+        let start = offset - self.origin();
         let available = usize::try_from(total - offset).unwrap_or(usize::MAX);
         let wanted = out.len().min(available);
         let mut done = 0;
         while done < wanted {
-            let at = offset + done as u64;
+            let at = start + done as u64;
             let head = (at % self.capacity) as usize;
             let room = (self.capacity as usize).saturating_sub(head);
             let take = (wanted - done).min(room);
@@ -421,6 +461,11 @@ impl Journal {
     fn floor_cell(&self) -> &AtomicU64 {
         // SAFETY: as in `total_cell`; `OFFSET_FLOOR` is 8-byte aligned too.
         unsafe { &*self.base.as_ptr().add(OFFSET_FLOOR).cast::<AtomicU64>() }
+    }
+
+    fn base_cell(&self) -> &AtomicU64 {
+        // SAFETY: as in `total_cell`; `OFFSET_BASE` is 8-byte aligned too.
+        unsafe { &*self.base.as_ptr().add(OFFSET_BASE).cast::<AtomicU64>() }
     }
 
     fn total_cell(&self) -> &AtomicU64 {
@@ -750,6 +795,50 @@ mod tests {
         assert_eq!(journal.retained_from(), 150);
         let mut out = [0u8; 8];
         assert_eq!(journal.copy_out(120, &mut out), None, "written over");
+    }
+
+    #[test]
+    fn a_journal_begun_further_on_names_its_bytes_from_there() {
+        const BASE: u64 = 1 << 40;
+        let journal = Journal::create(MIN_CAPACITY).unwrap();
+        assert!(journal.start_at(BASE));
+        assert_eq!((journal.total(), journal.ring_from()), (BASE, BASE));
+        // What was written before the beginning was said is named from there all the same.
+        let early = Journal::create(MIN_CAPACITY).unwrap();
+        early.append(b"$ ");
+        assert!(early.start_at(BASE));
+        assert_eq!((early.ring_from(), early.total()), (BASE, BASE + 2));
+        let mut out = [0u8; 4];
+        assert_eq!(early.copy_out(BASE, &mut out), Some(2));
+        assert_eq!(&out[..2], b"$ ");
+        assert_eq!(journal.answered(), Some(BASE));
+        assert_eq!(journal.floor(), 0);
+        journal.append(b"one\ntwo");
+        assert_eq!(journal.total(), BASE + 7);
+        let mut out = [0u8; 16];
+        assert_eq!(journal.copy_out(BASE, &mut out), Some(7));
+        assert_eq!(&out[..7], b"one\ntwo");
+        assert_eq!(
+            journal.copy_out(7, &mut out),
+            None,
+            "a byte of the stream before"
+        );
+        assert_eq!(journal.line_start(), BASE + 4);
+        journal.set_answered(BASE + 3);
+        assert_eq!(journal.answered(), Some(BASE + 3));
+        journal.set_floor(BASE + 4);
+        assert_eq!(journal.floor(), BASE + 4);
+        assert_eq!(journal.retained_from(), BASE + 4);
+        // Another mapping of it reads the same beginning, and it is set once.
+        let second = Journal::open(dup_of(&journal)).unwrap();
+        assert_eq!(second.total(), BASE + 7);
+        assert!(!second.start_at(2 * BASE));
+        // The ring wraps on its own bytes, whatever they are counted from.
+        let cap = MIN_CAPACITY as usize;
+        journal.append(&pattern(0, cap + 100));
+        assert_eq!(journal.ring_from(), journal.total() - MIN_CAPACITY);
+        assert_eq!(journal.copy_out(journal.total() - 10, &mut out), Some(10));
+        assert_eq!(&out[..10], &pattern(0, cap + 100)[cap + 90..]);
     }
 
     fn dup_of(journal: &Journal) -> OwnedFd {

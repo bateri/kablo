@@ -28,11 +28,13 @@ section is not released.
 
 ### Added
 
-- **A terminal can be kept on disk.** bateri can ask kablo to keep how a terminal was started and what it shows, so that it can be started again later. The screen and history are then written to `~/.local/share/bateri/kept/`, readable only by you, and removed when you end the terminal or its program exits; the line being typed is never in them.
+- **A terminal can be kept on disk.** bateri can ask kablo to keep how a terminal was started and what it shows, so that it can be started again later. The screen and history are then written to `~/.local/share/bateri/kept/`, readable only by you, and removed when you end the terminal or exit its program; the line being typed is never in them.
+- **A kept terminal comes back after a restart.** An app that asks for it gets the same terminal number, a new shell in the directory the old one was in, and the old screen and history above it. `kablo list` shows the ones waiting as `sleeping`, and `kablo end` removes one.
 
 ### Changed
 
 - **`kablo-proto`: `Message::Forget` is now `Message::Forget { memory_only }`,** and there is a new message, `keep`. Forgetting with `memory_only: false` also empties what is kept on disk.
+- **`kablo-proto`: starting a sleeping terminal.** `Message::Attached` has a new field, `revived`, and there are `View::revive`, `State::SLEEPING` and `ErrorCode::REVIVE_FAILED`. An app that lists terminals sees the sleeping ones only with this version of the library.
 
 ### Fixed
 

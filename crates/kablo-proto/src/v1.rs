@@ -362,6 +362,11 @@ pub struct View {
     /// name does. It is a property of the view, so a client that attaches again
     /// with the view it had (a bridge that reconnects) keeps its name.
     pub name: Option<ClientName>,
+    /// Start the terminal again if it sleeps: if nothing answers for it and it is kept on
+    /// disk ([`Message::Keep`]), the bridge of `kablo attach` starts it again under its own
+    /// name before attaching, and the `attached` that follows says so. A client without the
+    /// bit is told there is no such session, as is one whose bridge is from before it.
+    pub revive: bool,
 }
 
 impl View {
@@ -378,12 +383,13 @@ impl View {
             take: false,
             every_byte: false,
             name: None,
+            revive: false,
         }
     }
 
     /// The wire form: a size and a flags byte (bit 0: picture, bit 1:
     /// picture if answered, bit 2: keep after the end, bit 3: take, bit 4: every
-    /// byte), then, if the client has
+    /// byte, bit 5: start it again if it sleeps), then, if the client has
     /// a name, its length as a byte and its bytes. A view with no name ends at
     /// the flags, as it did before names.
     fn write(&self, out: &mut Vec<u8>) {
@@ -393,7 +399,8 @@ impl View {
                 | (u8::from(self.picture_if_answered) << 1)
                 | (u8::from(self.keep_after_end) << 2)
                 | (u8::from(self.take) << 3)
-                | (u8::from(self.every_byte) << 4),
+                | (u8::from(self.every_byte) << 4)
+                | (u8::from(self.revive) << 5),
         );
         if let Some(name) = &self.name {
             out.push(name.len);
@@ -423,6 +430,7 @@ impl View {
             take: flags & 8 != 0,
             every_byte: flags & 16 != 0,
             name,
+            revive: flags & 32 != 0,
         })
     }
 }
@@ -477,6 +485,10 @@ impl State {
     pub const ENDED: State = State(1);
     /// The relay keeps failing; the program is alive but nobody can attach.
     pub const BROKEN: State = State(2);
+    /// Kept on disk and not running: an `attach` whose view asks for it starts it again. Its
+    /// process id is 0. In a `list_reply` it is an entry of its own key, which a reader from
+    /// before it does not see.
+    pub const SLEEPING: State = State(3);
 }
 
 /// Why a request failed. A code this version does not name still arrives
@@ -510,6 +522,9 @@ impl ErrorCode {
     /// is the name that client gave itself, empty if it gave none. The
     /// connection and its other sessions are unaffected.
     pub const TAKEN: ErrorCode = ErrorCode(9);
+    /// A terminal that is kept on disk could not be started again, for the reason the text
+    /// gives; its record is as it was and another `attach` tries anew.
+    pub const REVIVE_FAILED: ErrorCode = ErrorCode(10);
 }
 
 /// The numbers of the keys a `write` can press and of the modifiers held with
@@ -1971,6 +1986,10 @@ impl Standing {
 
 /// The key under which a `list_reply` block holds each session's status.
 const LISTED: u16 = 1;
+/// The key of an entry of a `list_reply` for a terminal that sleeps ([`State::SLEEPING`]), so
+/// that a reader from before that state does not take it for a running or an ended one: it
+/// skips the key.
+const LISTED_SLEEPING: u16 = 2;
 
 /// A message, without the session it concerns (see [`Packet`]).
 ///
@@ -2141,6 +2160,9 @@ pub enum Message {
         /// server from before this field says; it is not written, so the two are
         /// the same bytes.
         answered: u64,
+        /// This `attach` started the terminal again: it was kept on disk and did not run
+        /// (the view asked for it, [`View::revive`]). The program is a new one.
+        revived: bool,
     },
     /// Server to client: program output starting at `offset`.
     Output {
@@ -2321,9 +2343,10 @@ impl Message {
                 offset,
                 truncated,
                 answered,
+                revived,
             } => {
                 let mut out = offset.to_be_bytes().to_vec();
-                out.push(u8::from(*truncated));
+                out.push(u8::from(*truncated) | (u8::from(*revived) << 1));
                 if *answered != 0 {
                     out.extend_from_slice(&answered.to_be_bytes());
                 }
@@ -2384,7 +2407,12 @@ impl Message {
             Message::ListReply(all) => {
                 let mut w = tlv::Writer::new();
                 for status in all {
-                    w.put(LISTED, &status.to_block());
+                    let key = if status.state == State::SLEEPING {
+                        LISTED_SLEEPING
+                    } else {
+                        LISTED
+                    };
+                    w.put(key, &status.to_block());
                 }
                 w.finish()
             }
@@ -2455,7 +2483,9 @@ impl Message {
             },
             kind::ATTACHED => {
                 let offset = f.u64()?;
-                let truncated = f.u8()? & 1 != 0;
+                let flags = f.u8()?;
+                let truncated = flags & 1 != 0;
+                let revived = flags & 2 != 0;
                 // Appended after the flags by a server that has more to say; an
                 // `attached` without a whole one, as the first servers sent it,
                 // answered nothing.
@@ -2464,6 +2494,7 @@ impl Message {
                     offset,
                     truncated,
                     answered,
+                    revived,
                 }
             }
             kind::OUTPUT => Message::Output {
@@ -2484,7 +2515,7 @@ impl Message {
                 let mut all = Vec::new();
                 for entry in tlv::entries(payload) {
                     let (key, value) = entry?;
-                    if key == LISTED {
+                    if key == LISTED || key == LISTED_SLEEPING {
                         all.push(Status::from_block(value)?);
                     }
                 }

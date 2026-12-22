@@ -912,6 +912,7 @@ fn half_a_picture_then_a_whole_one(
                                     offset: 100,
                                     truncated,
                                     answered: 0,
+                                    revived: false,
                                 },
                             );
                             send(

@@ -1,0 +1,8 @@
+# error: a kept terminal could not be started again
+84                       # kind 0x84: error
+00                       # channel 0: terminal session
+04                       # session id length 4
+00 00 00 09              # payload length 9
+77 6f 72 6b              # session id "work"
+00 0a                    # code 10: revive_failed
+6e 6f 20 73 68 65 6c     # "no shel"

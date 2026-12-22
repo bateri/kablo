@@ -911,6 +911,29 @@ pub fn is_regular_file(fd: BorrowedFd<'_>) -> bool {
     ok && found.st_mode & libc::S_IFMT == libc::S_IFREG
 }
 
+/// The home directory: `HOME` when it names one, else the passwd entry's.
+pub fn home_directory() -> Option<Vec<u8>> {
+    std::env::var_os("HOME")
+        .map(std::os::unix::ffi::OsStringExt::into_vec)
+        .filter(|home| is_enterable(home))
+        .or_else(|| {
+            passwd()
+                .map(|entry| entry.home)
+                .filter(|home| is_enterable(home))
+        })
+}
+
+/// Whether a program can be started in `dir`: it is there, a directory, and may be entered.
+pub fn is_enterable(dir: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(dir));
+    let Ok(name) = std::ffi::CString::new(dir) else {
+        return false;
+    };
+    // SAFETY: `name` is a NUL-terminated string that lives for the call.
+    path.is_absolute() && path.is_dir() && unsafe { libc::access(name.as_ptr(), libc::X_OK) } == 0
+}
+
 /// Whether `fd` is a terminal.
 pub fn is_tty(fd: BorrowedFd<'_>) -> bool {
     // SAFETY: `fd` is open for the call.

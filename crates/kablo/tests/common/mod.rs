@@ -496,6 +496,8 @@ pub struct Conn {
     pub next: u64,
     /// What `attached` said: where the stream starts, and whether it was cut.
     pub attached: Option<(u64, bool)>,
+    /// Whether an `attached` said the terminal was started again.
+    pub revived: bool,
     /// How far `attached` said the questions were answered (0 when it does not
     /// say), from the last one.
     pub answered: u64,
@@ -537,6 +539,7 @@ impl Conn {
             data: Vec::new(),
             next: 0,
             attached: None,
+            revived: false,
             answered: 0,
             pictures: Vec::new(),
             ended: None,
@@ -616,8 +619,10 @@ impl Conn {
                     offset,
                     truncated,
                     answered,
+                    revived,
                 } => {
                     self.note("attached");
+                    self.revived |= revived;
                     self.attached = Some((offset, truncated));
                     self.answered = answered;
                     self.next = offset;
@@ -893,6 +898,8 @@ pub struct Seen {
     /// Every `attached` received: where the stream started, and whether it
     /// was cut.
     pub attached: Vec<(u64, bool)>,
+    /// How many of them said the terminal was started again.
+    pub revived: usize,
     /// Every picture received, across attaches.
     pub pictures: Vec<Pic>,
     pub ended: Option<Exit>,
@@ -1100,9 +1107,13 @@ impl Bridge {
             let name = packet.session.as_ref().map(|s| s.as_str().to_owned());
             match packet.message {
                 Message::Attached {
-                    offset, truncated, ..
+                    offset,
+                    truncated,
+                    revived,
+                    ..
                 } => {
                     let seen = self.sessions.entry(name.unwrap()).or_default();
+                    seen.revived += usize::from(revived);
                     seen.attached.push((offset, truncated));
                     seen.next = offset;
                 }

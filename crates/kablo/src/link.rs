@@ -47,9 +47,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use kablo_proto::SessionId;
-use kablo_proto::v1::{Capture, ErrorCode, Message, Packet, Size, View};
+use kablo_proto::v1::{Capture, ErrorCode, Message, NewSession, Packet, Size, View};
 
 use crate::peer::{Gone, Peer};
+use crate::revive::{self, Revival};
 use crate::{sockdir, sys};
 
 /// How long a session may stay unreachable (from the moment a connection was
@@ -135,6 +136,15 @@ pub struct Link {
     typed: bool,
     /// How many connections the link has made again.
     reconnects: u32,
+    /// The link's terminal was started again for it and the client has not been told: the
+    /// next `attached` says so.
+    revived: bool,
+    /// The terminal was started again since the last connection that was made: one more
+    /// refusal is a failure, not another start.
+    reviving: bool,
+    /// How the client last said the terminal is to be started again, said again on every new
+    /// connection: a relay that is replaced may have left without reading it.
+    keep: Option<NewSession>,
     /// Requests that arrived while there was no connection to put them on.
     parked: Vec<Packet>,
     parked_bytes: usize,
@@ -171,6 +181,9 @@ impl Link {
                 pings: 0,
                 typed: false,
                 reconnects: 0,
+                revived: false,
+                reviving: false,
+                keep: None,
                 parked: Vec::new(),
                 parked_bytes: 0,
                 give_up_at: Some(now + WAIT),
@@ -186,6 +199,11 @@ impl Link {
     /// What to tell a client for a session whose socket could not be connected to.
     pub fn refusal(id: &SessionId, error: &io::Error) -> Packet {
         refusal(id, error)
+    }
+
+    /// The session was started again for this link: its first `attached` tells the client.
+    pub fn mark_revived(&mut self) {
+        self.revived = true;
     }
 
     /// The session this is a link to.
@@ -289,6 +307,7 @@ impl Link {
             Message::Read(capture) => self.reads.push_back(*capture),
             Message::Wait => self.waiting = true,
             Message::Watch => self.watching = true,
+            Message::Keep(request) => self.keep = Some(request.clone()),
             Message::Ping(_) => {
                 self.pings += 1;
                 self.typed = false;
@@ -381,7 +400,8 @@ impl Link {
     /// Files what came from the session: keeps the count of what the client
     /// has been given, and hides what the link asked for on its own.
     fn accept(&mut self, packets: Vec<Packet>, out: &mut Vec<Packet>) {
-        for packet in packets {
+        for mut packet in packets {
+            let mut answers_attach = false;
             match &packet.message {
                 Message::Attached {
                     offset, truncated, ..
@@ -412,6 +432,7 @@ impl Link {
                         // stream that was asked to be.
                         attach.owed |= *truncated;
                     }
+                    answers_attach = true;
                 }
                 Message::Picture { more, .. } => {
                     // The picture of an attach, or the answer to a `read`: the
@@ -459,6 +480,12 @@ impl Link {
                     self.status_pending = self.status_pending.saturating_sub(1);
                 }
                 _ => {}
+            }
+            if answers_attach
+                && std::mem::take(&mut self.revived)
+                && let Message::Attached { revived, .. } = &mut packet.message
+            {
+                *revived = true;
             }
             out.push(packet);
         }
@@ -534,6 +561,7 @@ impl Link {
         match Peer::connect(&self.path) {
             Ok(mut peer) => {
                 self.reconnects += 1;
+                self.reviving = false;
                 // Whatever the old connection owed died with it.
                 self.swallow = 0;
                 if let Some(attach) = &self.attach {
@@ -575,6 +603,9 @@ impl Link {
                 if self.watching {
                     peer.queue(&Packet::about(self.id.clone(), Message::Watch));
                 }
+                if let Some(keep) = &self.keep {
+                    peer.queue(&Packet::about(self.id.clone(), Message::Keep(keep.clone())));
+                }
                 for packet in std::mem::take(&mut self.parked) {
                     peer.queue(&packet);
                 }
@@ -590,12 +621,49 @@ impl Link {
                 self.retry_at = Some(now + RETRY);
             }
             Err(e) => {
+                if self.start_again(&e, now, out) {
+                    return;
+                }
                 let packet = refusal(&self.id, &e);
                 self.gone = true;
                 self.peer = None;
                 out.push(packet);
             }
         }
+    }
+
+    /// What a refused connection means to a client that asked for a sleeping terminal to be
+    /// started: whether it was, or is being told why it was not. `false` when the refusal
+    /// stands.
+    fn start_again(&mut self, error: &io::Error, now: Instant, out: &mut Vec<Packet>) -> bool {
+        let gone = matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        );
+        let Some(view) = self.attach.as_ref().and_then(|attach| attach.view) else {
+            return false;
+        };
+        let Some(dir) = self.path.parent() else {
+            return false;
+        };
+        if !gone || !view.revive || self.reviving {
+            return false;
+        }
+        match revive::revive(dir, &self.id, Some(view.size)) {
+            Revival::Started => self.revived = true,
+            Revival::Running => {}
+            Revival::NotKept => return false,
+            Revival::Failed(why) => {
+                self.fail(ErrorCode::REVIVE_FAILED, &why, out);
+                return true;
+            }
+        }
+        self.reviving = true;
+        // A start takes its time: the patience for the connection is counted from after it.
+        let started = now.max(Instant::now());
+        self.give_up_at = Some(started + WAIT);
+        self.retry_at = Some(started);
+        true
     }
 
     fn fail(&mut self, code: ErrorCode, text: &str, out: &mut Vec<Packet>) {
@@ -630,6 +698,7 @@ fn remembered(message: &Message) -> bool {
             | Message::Read(_)
             | Message::Wait
             | Message::Watch
+            | Message::Keep(_)
     )
 }
 
@@ -824,6 +893,7 @@ mod tests {
         about(Message::Attached {
             offset: 0,
             truncated: false,
+            revived: false,
             answered: 0,
         })
     }

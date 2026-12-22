@@ -62,6 +62,7 @@ fn record_of(pid: u32) -> Record {
     Record {
         sockets: PathBuf::from("/tmp/kablo-none"),
         pid,
+        base: 0,
         request,
     }
 }
@@ -333,4 +334,34 @@ fn the_directory_the_shell_said_is_this_machines_newest() {
     );
     assert_eq!(directory_said(&urls, b"other"), Some(b"/older".to_vec()));
     assert_eq!(directory_said(&urls[..1], b"other"), None);
+}
+
+#[test]
+fn the_file_and_the_screen_meet_where_the_screen_begins() {
+    let lines = |all: &[&str]| -> Vec<Vec<u8>> {
+        all.iter()
+            .map(|line| format!("{line}\r\n").into_bytes())
+            .collect()
+    };
+    let older = |kept: &[&str], shown: &[&str]| older_than(&lines(kept), &lines(shown));
+    // The screen holds the end of what the file has, and more.
+    assert_eq!(older(&["a", "b", "c", "d"], &["c", "d", "e"]), 2);
+    assert_eq!(older(&["a", "b"], &["a", "b", "c"]), 0);
+    // Nothing of the file is on it, or it holds nothing: all of the file is older.
+    assert_eq!(older(&["a", "b"], &["x", "y"]), 2);
+    assert_eq!(older(&["a", "b"], &[]), 2);
+    assert_eq!(older(&["a", "b"], &["", ""]), 2);
+    // A screen built from the middle of a line: that line is taken from the screen.
+    assert_eq!(
+        older(&["aaa", "bbb", "ccc", "ddd"], &["b", "ccc", "ddd"]),
+        1
+    );
+    // Lines that repeat meet at the last place, so that nothing is lost.
+    assert_eq!(older(&["x", "y", "x", "y"], &["x", "y", "z"]), 2);
+    // The colours and links of a line are not what it says.
+    let kept = vec![
+        b"one\r\n".to_vec(),
+        b"\x1b]8;;a:1\x1b\\\x1b[31mtwo\x1b[0m\x1b]8;;\x07\r\n".to_vec(),
+    ];
+    assert_eq!(older_than(&kept, &lines(&["two", "three"])), 1);
 }

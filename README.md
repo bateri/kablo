@@ -124,6 +124,26 @@ someone who does not linger stops soon after the last login and would take
 the scope with it. Most distributions ship `KillUserProcesses=no` and need
 nothing, and macOS needs nothing.
 
+## After a restart
+
+Nothing of a session outlives a restart of the machine: its processes end with
+it. A client can ask kablo to keep a session (`keep`, which bateri does), and
+a kept one can be started again afterwards: it has the same id, a new shell in
+the directory the old one was last in, and above it the screen and history the
+old one showed. Programs that were running are not brought back. Until a
+client asks for it, `kablo list` shows such a session as `sleeping`;
+`kablo end ID` removes it.
+
+What is kept is in `~/.local/share/bateri/kept/<id>/`: how the session was
+started (the program, the environment variables the client added, the
+directory) and its screen and history as text. It is written ten seconds after
+output, when the last client leaves and when kablo is told to stop, so a crash
+of the machine can lose the last seconds. It never holds the alternate screen
+(a full-screen program), pictures, the clipboard, or the line being typed at a
+waiting shell. It goes when the session is ended and when its program calls
+`exit` (a program that is killed keeps its record), and after thirty days if
+it is never started again.
+
 ## Over ssh
 
 ```sh
@@ -242,6 +262,9 @@ them. It is spoken over its standard input and output ([docs/PROTOCOL.md](docs/P
   included. It is kept in memory (a `memfd` on Linux, anonymous shared memory
   on macOS), not in a file, up to a limit per session, and it goes
   when the session does.
+- A session a client asked to `keep` has its screen and history in a file
+  (above), readable by you alone and not encrypted: what a program printed
+  there stays on disk until the session is ended.
 
 ## Limits
 

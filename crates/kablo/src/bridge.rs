@@ -68,12 +68,13 @@ use kablo_proto::v1::{
 use kablo_proto::{SessionId, WIRE};
 
 use crate::handshake::{Opening, Served};
-use crate::kept::Store;
+use crate::kept::{self, Store};
 use crate::launch::{self, Failure};
 use crate::link::Link;
 use crate::mailbox::{self, Mailbox};
 use crate::outbound::{self, Outbound};
 use crate::peer;
+use crate::revive::{self, Revival};
 use crate::scan::{self, Scan};
 use crate::streams::{self, Streams};
 use crate::{journal, sockdir, sys};
@@ -340,7 +341,11 @@ impl Bridge {
             .partition(Scan::is_finished);
         self.scans = running;
         for scan in done {
-            outgoing.push(Packet::connection(Message::ListReply(scan.into_statuses())));
+            let mut statuses = scan.into_statuses();
+            if let Some(store) = Store::open() {
+                statuses.extend(store.sleeping(&self.dir, &statuses));
+            }
+            outgoing.push(Packet::connection(Message::ListReply(statuses)));
         }
     }
 
@@ -487,6 +492,91 @@ impl Bridge {
         self.streams.handle(from, packet, &mut self.stream_out);
     }
 
+    /// A request for a terminal whose socket took no connection, `refused` being what that is
+    /// told: it may be one that is kept and sleeps. An `attach` that asks for it starts it and
+    /// the link to it comes back; the rest of what a sleeping terminal takes is answered here.
+    fn asleep(
+        &mut self,
+        id: &SessionId,
+        message: &Message,
+        refused: Packet,
+        outgoing: &mut Vec<Packet>,
+    ) -> Option<Link> {
+        let gone = matches!(
+            &refused.message,
+            Message::Error { code, .. } if *code == ErrorCode::UNKNOWN_SESSION
+        );
+        if !gone {
+            outgoing.push(refused);
+            return None;
+        }
+        match message {
+            Message::Attach {
+                view: Some(view), ..
+            } if view.revive => {
+                let started = match revive::revive(&self.dir, id, Some(view.size)) {
+                    Revival::Started => true,
+                    Revival::Running => false,
+                    Revival::NotKept => {
+                        outgoing.push(refused);
+                        return None;
+                    }
+                    Revival::Failed(why) => {
+                        outgoing.push(Packet::error(
+                            Some(id.clone()),
+                            ErrorCode::REVIVE_FAILED,
+                            &why,
+                        ));
+                        return None;
+                    }
+                };
+                // A start takes its time: the link's patience is counted from after it.
+                match Link::open(&self.dir, id.clone(), Instant::now()) {
+                    Ok(mut link) => {
+                        if started {
+                            link.mark_revived();
+                        }
+                        Some(link)
+                    }
+                    Err(packet) => {
+                        outgoing.push(*packet);
+                        None
+                    }
+                }
+            }
+            _ => {
+                let kept = Store::open().and_then(|store| {
+                    let record = store.of(&self.dir, id).ok()??;
+                    Some((store, record))
+                });
+                match (kept, message) {
+                    // The person ends it: what is kept of it is all there is to end.
+                    (Some((store, _)), Message::Terminate { .. }) => {
+                        if !store.end_sleeping(&self.dir, id) {
+                            // Started meanwhile: it is ended as one that runs.
+                            return Link::open(&self.dir, id.clone(), Instant::now())
+                                .map_err(|packet| outgoing.push(*packet))
+                                .ok();
+                        }
+                    }
+                    (Some((_, record)), Message::Status) => outgoing.push(Packet::about(
+                        id.clone(),
+                        Message::StatusReply(kept::asleep(id.clone(), &record)),
+                    )),
+                    (Some((store, mut record)), Message::Keep(request)) => {
+                        let directory = record.request.cwd.take();
+                        record.request = request.clone();
+                        record.request.cwd = directory;
+                        // A record that cannot be written stays as it was.
+                        let _ = store.put_request(id, &record);
+                    }
+                    _ => outgoing.push(refused),
+                }
+                None
+            }
+        }
+    }
+
     /// Sends a request for session `id` to its relay, connecting first if this
     /// is the first one.
     fn route(&mut self, id: SessionId, message: Message, now: Instant, outgoing: &mut Vec<Packet>) {
@@ -514,13 +604,15 @@ impl Bridge {
                     }
                     _ => {}
                 }
-                match Link::open(&self.dir, id.clone(), now) {
-                    Ok(link) => {
-                        self.links.push(link);
-                        self.links.len() - 1
-                    }
-                    Err(packet) => return outgoing.push(*packet),
-                }
+                let link = match Link::open(&self.dir, id.clone(), now) {
+                    Ok(link) => link,
+                    Err(refused) => match self.asleep(&id, &message, *refused, outgoing) {
+                        Some(link) => link,
+                        None => return,
+                    },
+                };
+                self.links.push(link);
+                self.links.len() - 1
             }
         };
         if let Some(link) = self.links.get_mut(index) {

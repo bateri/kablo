@@ -253,6 +253,8 @@ pub(crate) fn lines(
         }));
     }
     keeper.numbers.retain(|uri, _| seen.contains(uri));
+    // A role that is still among the marks is learnt again at the next look.
+    keeper.roles.retain(|uri, _| seen.contains(uri));
     if skip_first && !lines.is_empty() {
         lines.remove(0);
     }

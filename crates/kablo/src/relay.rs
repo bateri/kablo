@@ -122,6 +122,9 @@ use crate::sockdir;
 use crate::sys;
 use crate::typing;
 
+/// What tells a relay that writes a record to stop: what is kept is written first.
+const STOP_SIGNALS: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGHUP];
+
 /// Program bytes in one `output` frame.
 const OUT_CHUNK: usize = 64 * 1024;
 
@@ -756,7 +759,8 @@ impl Relay {
         };
         relay.hold_spare();
         if let Some(dir) = relay.directory() {
-            relay.keeping = Keeping::resume(&relay.id, &dir, relay.child_pid);
+            relay.keeping =
+                Keeping::resume(&relay.id, &dir, relay.child_pid, relay.journal.origin());
             if relay.keeping.is_some() {
                 relay.heed_stop();
             }
@@ -882,6 +886,10 @@ impl Relay {
                     self.forget_label();
                     self.forget_marks();
                 } else {
+                    // The file as this screen has it, so that the next relay, whose screen
+                    // may hold less, finds everything before what it has. Read as far as
+                    // the screen has: nothing more is parsed now.
+                    self.write_left();
                     self.leave_screen();
                 }
                 // The screen is left as far as it has read, and every byte of the journal
@@ -947,9 +955,15 @@ impl Relay {
                 self.baseline_stamps();
                 self.live = true;
                 self.reading = true;
-                // The relay before this one may not have written what it last read.
+                // The relay before this one may not have written what it last read; and
+                // one that came after a crash has less of the past than the file.
                 if let Some(keeping) = &mut self.keeping {
-                    keeping.arm(Instant::now());
+                    keeping.hold_older();
+                    if matches!(self.exit, Some(Exit::Code(_))) {
+                        keeping.ended(Instant::now());
+                    } else {
+                        keeping.arm(Instant::now());
+                    }
                 }
                 if self.exit.is_some() {
                     self.drain_to_the_end();
@@ -961,13 +975,21 @@ impl Relay {
             }
             ToRelay::ChildEnded(exit) => {
                 self.exit = Some(exit);
-                if let Some(keeping) = &mut self.keeping {
+                // A program that called exit takes its record with it; one that was
+                // killed (no memory, a `kill`) did not ask for that.
+                if matches!(exit, Exit::Code(_))
+                    && let Some(keeping) = &mut self.keeping
+                {
                     keeping.ended(Instant::now());
                 }
                 if self.reading {
                     self.drain_to_the_end();
                 } else {
                     self.catch_up();
+                }
+                // The record stays, so it is to say what the program said last.
+                if matches!(exit, Exit::Signal(_)) {
+                    self.write_kept();
                 }
                 // Nothing runs in the terminal any more: what the clients were
                 // told (a password being asked, an ssh session) is over, and
@@ -2069,6 +2091,7 @@ impl Relay {
                 // answered, as it does for the relay (`replayed_mark`). What was kept
                 // for this client is its to answer: it is told where the keeping began.
                 answered: kept.or(self.journal.answered()).unwrap_or(total),
+                revived: false,
             },
         );
         // Then what the terminal is doing: before the picture and the
@@ -2117,9 +2140,21 @@ impl Relay {
         // it stands at, which is also the floor.
         self.catch_up();
         self.feed_screen(Feed::Spent);
+        // What is forgotten in memory alone stays on disk: it is written there first.
+        if memory_only {
+            self.write_kept();
+            if let Some(keeping) = &mut self.keeping {
+                keeping.hold_older();
+            }
+        }
         let mut state = self.core.lock();
         self.journal.set_floor(state.at);
         state.reach_floor(&self.journal);
+        // A floor at the very beginning of the stream reads as none: a terminal that was
+        // started again and has said nothing yet forgets what it came with all the same.
+        if state.at == self.journal.origin() {
+            state.screen.forget_history();
+        }
         let size = state.screen.size();
         drop(state);
         if !memory_only && let Some(keeping) = &mut self.keeping {
@@ -2141,7 +2176,7 @@ impl Relay {
             &mut self.keeping,
             &self.id,
             &dir,
-            self.child_pid,
+            (self.child_pid, self.journal.origin()),
             request,
             directory,
         );
@@ -2158,7 +2193,8 @@ impl Relay {
     /// Takes a signal to stop through a pipe, so that what is kept is written first.
     fn heed_stop(&mut self) {
         if self.stop.is_none() {
-            self.stop = sys::signal_pipe(&[libc::SIGTERM]).ok();
+            // A hang-up comes with the stop where a service manager is asked to send one.
+            self.stop = sys::signal_pipe(&STOP_SIGNALS).ok();
         }
     }
 
@@ -2170,12 +2206,12 @@ impl Relay {
             .stop
             .as_ref()
             .and_then(|stop| sys::signal_in(stop.as_fd()));
-        if signalled != Some(libc::SIGTERM) {
+        let Some(signal) = signalled.filter(|signal| STOP_SIGNALS.contains(signal)) else {
             return;
-        }
+        };
         self.write_kept();
-        sys::release_signals(&[libc::SIGTERM]);
-        sys::raise(libc::SIGTERM);
+        sys::release_signals(&STOP_SIGNALS);
+        sys::raise(signal);
     }
 
     /// The directory the shell is in, else the one it last said it is in on this machine.
@@ -2185,6 +2221,14 @@ impl Relay {
             let said = self.core.lock().screen.directories();
             kept::directory_said(&said, &sys::host_name())
         })
+    }
+
+    /// Writes the screen as it stands to the terminal's record.
+    fn write_left(&mut self) {
+        let directory = procinfo::shell_directory(self.child_pid);
+        if let Some(keeping) = &mut self.keeping {
+            keeping.write(&self.core.lock().screen, directory);
+        }
     }
 
     /// Writes what the screen shows now to the terminal's record.
@@ -2510,6 +2554,7 @@ impl Relay {
                 forgetting: leaving.screen.forgetting,
                 last_reply: leaving.last_reply,
                 bytes: leaving.screen.bytes,
+                revived: false,
             },
         );
     }
@@ -2534,6 +2579,9 @@ impl Relay {
             return;
         };
         let (offset, last_reply) = (left.offset, left.last_reply);
+        // A terminal started again: its journal is new, and its stream goes on far past
+        // where the screen it was left with stood.
+        let revived = left.revived && self.journal.start_at(offset);
         let left = kablo_screen::Left {
             columns: left.columns,
             rows: left.rows,
@@ -2545,6 +2593,13 @@ impl Relay {
         let mut state = core.lock();
         if state.come_after(&left, offset, last_reply, &journal) {
             core.parsed_to(state.at);
+        }
+        drop(state);
+        if revived && let Some(dir) = self.directory() {
+            self.keeping = Keeping::revived(&self.id, &dir, self.child_pid, offset);
+            if self.keeping.is_some() {
+                self.heed_stop();
+            }
         }
     }
 
@@ -3370,6 +3425,7 @@ mod tests {
             forgetting: left.forgetting,
             last_reply: from + 9,
             bytes: left.bytes.clone(),
+            revived: false,
         };
         // A screen that stood before what the ring holds cannot be brought up to now, and one
         // from past the end is not of this stream: the relay's own stays, and the file goes.
@@ -3625,6 +3681,7 @@ mod tests {
         let record = kept::Record {
             sockets: std::env::temp_dir(),
             pid: relay.child_pid,
+            base: 0,
             request: NewSession::default(),
         };
         relay.keeping = Some(Keeping::new(
@@ -4729,6 +4786,32 @@ mod tests {
             "{:?}",
             packet.message
         );
+    }
+
+    #[test]
+    fn a_forget_before_anything_was_said_since_a_start_still_forgets_what_came_with_it() {
+        // A terminal that was started again: its stream begins further on, and its screen
+        // holds what it came with and nothing of the journal.
+        let journal = Journal::create(MIN_CAPACITY).unwrap();
+        assert!(journal.start_at(1 << 40));
+        let (mut relay, _slave) = relay_over(journal);
+        let (client, _far) = client_of(false);
+        relay.clients.push(client);
+        let past: Vec<u8> = (0..30)
+            .flat_map(|row| format!("old-{row}\r\n").into_bytes())
+            .collect();
+        {
+            let mut state = relay.core.lock();
+            state.at = relay.journal.total();
+            state.screen.feed(&past);
+        }
+        let kept = |relay: &Relay| {
+            let lines = relay.core.lock().screen.kept_lines(&mut Default::default());
+            String::from_utf8_lossy(&lines.concat()).into_owned()
+        };
+        assert!(kept(&relay).contains("old-0"), "{:?}", kept(&relay));
+        relay.forget(0, false);
+        assert!(!kept(&relay).contains("old-0"), "{:?}", kept(&relay));
     }
 
     #[test]

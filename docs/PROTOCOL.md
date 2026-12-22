@@ -109,7 +109,7 @@ messages of channel 0, and the messages of channel 1 follow it.
 
 | kind | name | session | payload |
 |---|---|---|---|
-| 0x01 | `attach` | yes | `offset: u64`, then optionally a view: `cols: u16, rows: u16, xpixel: u16, ypixel: u16, flags: u8` (bit 0: picture, bit 1: picture if answered, bit 2: keep after the end, bit 3: take, bit 4: every byte), then optionally the client's name: `length: u8` and that many bytes of UTF-8, at most 63 |
+| 0x01 | `attach` | yes | `offset: u64`, then optionally a view: `cols: u16, rows: u16, xpixel: u16, ypixel: u16, flags: u8` (bit 0: picture, bit 1: picture if answered, bit 2: keep after the end, bit 3: take, bit 4: every byte, bit 5: start it again if it sleeps), then optionally the client's name: `length: u8` and that many bytes of UTF-8, at most 63 |
 | 0x02 | `detach` | yes | (empty) |
 | 0x03 | `resize` | yes | `cols: u16, rows: u16, xpixel: u16, ypixel: u16` |
 | 0x04 | `terminate` | yes | `flags: u8` (bit 0: force) |
@@ -130,7 +130,7 @@ messages of channel 0, and the messages of channel 1 follow it.
 | 0x13 | `drop_input` | yes | (empty) |
 | 0x14 | `watch` | yes | (empty) |
 | 0x15 | `keep` | yes | TLV block, as `new` |
-| 0x81 | `attached` | yes | `offset: u64, flags: u8` (bit 0: truncated), then optionally `answered: u64` |
+| 0x81 | `attached` | yes | `offset: u64, flags: u8` (bit 0: truncated, bit 1: the session was started again for this `attach`), then optionally `answered: u64` |
 | 0x82 | `output` | yes | `offset: u64`, then the bytes |
 | 0x83 | `ended` | yes | `kind: u8` (0 exit code, 1 signal), `value: i32` |
 | 0x84 | `error` | optional | `code: u16`, then UTF-8 text |
@@ -201,7 +201,7 @@ The TLV block of `status_reply` and `created`, and the value of each entry in
 | 4 | bytes | `directory`: the foreground program's working directory |
 | 5 | 8 bytes | `size`: columns, rows, xpixel, ypixel |
 | 6 | u32 | `clients`: how many are attached |
-| 7 | u8 | `state`: 0 running, 1 ended, 2 broken (the relay keeps failing; the shell is alive) |
+| 7 | u8 | `state`: 0 running, 1 ended, 2 broken (the relay keeps failing; the shell is alive), 3 sleeping (kept on disk, nothing of it runs; see `keep`) |
 | 8 | u64 | `offset`: the total bytes the program has written |
 | 9 | u64 | `retained`: the oldest offset a client is given without a picture: the oldest the journal holds, or the offset the past was last forgotten at (`forget`) when that is later |
 | 10 | 5 bytes | `exit`: as in `ended`, present once the program has ended |
@@ -241,7 +241,10 @@ A status takes in what the session's connections had sent by the time the
 question came: a client that left, or sent `detach`, before somebody asked is
 not counted in `clients`, whichever connection either of them was on.
 `list_reply` is a block of entries with key 1 (`session`), each holding one
-status block. Keys 3, 4 and 13 to 15 are the terminal's state as `state` says it
+status block, and key 2 (`sleeping`) for each session that is kept and does not run: its
+`state` is 3 and its `pid` 0, and only its directory, size and label are known. They have a
+key of their own so that a reader from before, which would take a state it does not know for
+an ended session, skips them. Keys 3, 4 and 13 to 15 are the terminal's state as `state` says it
 (below), looked at when the question came.
 
 ### state
@@ -528,15 +531,33 @@ arguments, the variables added to its environment, and how many lines of history
 keeps. The directory it names is not taken: the server records the one the shell is in.
 Nothing is written for a terminal no `keep` has named. The record is in
 `~/.local/share/bateri/kept/<id>/`, readable by the user alone: the request, and the
-screen and history as text with their colours and links, never the alternate screen,
+screen and history as text with their colours and the marks of finished commands, never the alternate screen,
 pictures, the clipboard, the title, modes, or the line being typed at a waiting shell.
 The screen is written ten seconds after output, when the last client leaves and when the
 relay is told to stop. A `keep` for a terminal that is kept says how to start it anew.
 The record goes when the session is ended by `terminate` (at once) and when its program
-exits (two seconds later); it stays when the relay or the keeper dies. Records of
+calls `exit` (two seconds later); it stays when a signal kills the program and when the relay
+or the keeper dies. Records of
 terminals that do not run and were not written for thirty days are removed when a bridge
 starts. It is a request like `status`: nothing is said when it is done, and a server
 from before this message skips it.
+
+**Sleeping sessions.** A session whose record is there and whose processes are not (the
+machine restarted, or they were killed) sleeps. An `attach` with bit 5 of its view's flags
+starts it again: the program and environment `keep` named, the same id, the directory the
+shell was last in (the user's home when it is gone), the size of the view; the kept screen
+and history come first, then whatever the new program writes. That `attached` has bit 1
+set and is `truncated`. A bridge whose connection to a session is lost does the same for an
+`attach` with the bit, and clients that ask at once get one program. Without the bit an
+`attach` to a sleeping session is answered as to one that is not there (code 1). `list` and
+`status` tell of it (`state` 3), `terminate` removes the record, `keep` changes what it is
+started with; everything else is answered with code 1. When it cannot be started the answer
+is code 10 with the reason as the text, and the record is as it was.
+
+The offsets of a session that was started again go on from far past where they stood: each
+start begins 2^40 bytes after the beginning of the one before. So an offset never names two
+different bytes, and a client that asks from where it was in an earlier life is given the
+screen (`truncated`).
 
 **`drop_input`** has no payload and asks the session to drop the input its program has
 not read: what was typed to the terminal (`input`, `write`, the server's own answers to
@@ -569,6 +590,7 @@ on to the session like `input`): a client that needs the input gone reads `versi
 | 7 | an `input` or a `write` was not written: the program is not taking what was typed before it |
 | 8 | a `write` was not written: the program has ended |
 | 9 | taken: another client attached with the `take` bit and this connection is no longer attached to the session; the text is the name that client gave itself, empty if it gave none |
+| 10 | a sleeping session could not be started again; the text is the reason, and what is kept of it stays |
 
 A code a reader has no name for is still a valid error. The text is for logs: a
 client that shows it to a person removes control characters first.
@@ -1284,6 +1306,9 @@ and the app. The program is the *sender*, the app is the bridge's *client*.
 - Anything else is a new version. The bytes of every message of every shipped
   version are kept as fixtures that a test reads and compares in both
   directions; a fixture is never edited.
+- What starting a sleeping session again added is of this kind: a bit of the view's flags,
+  a bit of `attached`'s, a `state`, a key of `list_reply` and an error code, with fixtures
+  of their own. A server from before ignores the bit and answers code 1.
 - What `keep` and the flag of `forget` added is of this kind: a new kind (0x15) and a
   new byte of flags, with fixtures of their own. A server from before skips `keep`, and
   a `forget` with the byte is an ordinary `forget` to it.

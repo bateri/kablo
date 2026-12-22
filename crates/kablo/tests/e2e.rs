@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use common::{Bridge, PATIENCE, rebuilt, same, signal, whole};
 use kablo_proto::v1::stream::{self, FailCode, MAX_WINDOW};
-use kablo_proto::v1::{ErrorCode, Exit, Message, NewSession, Size, State};
+use kablo_proto::v1::{Capture, ErrorCode, Exit, Message, NewSession, Size, State, View};
 
 /// The port of the TCP echo server inside the container (tests/e2e/Dockerfile),
 /// which only the server's own `127.0.0.1` reaches.
@@ -1107,4 +1107,111 @@ fn an_app_that_connects_again_is_given_the_conversations_not_the_half_dead_conne
 
     drop((old, new));
     server.clean_up(&prefix);
+}
+
+/// Starts a session, has it kept, ends everything of it as a server that restarts does, and
+/// asks for it again: the same number, in the same directory, with what it had shown.
+fn a_terminal_the_server_lost_comes_back(sockets_too: bool) {
+    let server = server();
+    let prefix = prefix(if sockets_too { "gone" } else { "stale" });
+    let id = format!("{prefix}-0");
+    let (mut bridge, _) = server.bridge();
+    let started = bridge.try_new(Some(&id), &["/bin/sh"]).expect("a session");
+    bridge.attach(&id, 0);
+    let mut request = NewSession::default();
+    request.argv = vec![b"/bin/sh".to_vec()];
+    request.env = vec![(b"PS1".to_vec(), b"kb> ".to_vec())];
+    bridge.send(Some(&id), Message::Keep(request));
+    bridge.type_in(&id, "cd /tmp; echo first-$((6*7))\n");
+    bridge.wait_for(&id, "first-42\r\n");
+    let stood = bridge.seen(&id).next;
+
+    // The screen is on disk a few seconds after the output.
+    let record = format!("/home/tester/.local/share/bateri/kept/{id}");
+    let start = Instant::now();
+    while server
+        .exec("grep", &["-c", "first-42", &format!("{record}/screen")])
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(0)
+        == 0
+    {
+        assert!(start.elapsed() < PATIENCE, "nothing was kept");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    drop(bridge);
+
+    let processes: Vec<u32> = [
+        server.pid_of(&format!("kablo warden --id {id}")),
+        server.pid_of(&format!("kablo relay --id {id}")),
+        Some(started.pid),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    assert_eq!(processes.len(), 3, "{processes:?}");
+    let numbers: Vec<String> = processes.iter().map(u32::to_string).collect();
+    let mut kill = vec!["-c", "kill -9 \"$@\"", "kill"];
+    kill.extend(numbers.iter().map(String::as_str));
+    server.exec("sh", &kill);
+    let start = Instant::now();
+    while server.count(&format!("--id {id}")) > 0 {
+        assert!(start.elapsed() < PATIENCE, "the processes stayed");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let socket = format!("find /tmp /run -name '{id}.sock' 2>/dev/null");
+    assert!(
+        server.exec("sh", &["-c", &socket]).contains(&id),
+        "the socket of a killed session stays"
+    );
+    if sockets_too {
+        server.exec("sh", &["-c", "rm -rf /tmp/kablo-* /run/user/*/kablo"]);
+        assert!(!server.exec("sh", &["-c", &socket]).contains(&id));
+    }
+
+    let (mut bridge, _) = server.bridge();
+    let mut view = View::new(Size {
+        cols: 80,
+        rows: 24,
+        xpixel: 0,
+        ypixel: 0,
+    });
+    view.revive = true;
+    bridge.send(
+        Some(&id),
+        Message::Attach {
+            offset: stood,
+            view: Some(view),
+        },
+    );
+    let wanted = id.clone();
+    bridge.until("attached", move |b| {
+        b.sessions
+            .get(&wanted)
+            .is_some_and(|s| !s.attached.is_empty())
+    });
+    let (offset, truncated) = bridge.seen(&id).attached[0];
+    assert!(truncated && offset >= 1 << 40, "{offset} {truncated}");
+    assert_eq!(bridge.seen(&id).revived, 1);
+    bridge.type_in(&id, "pwd\n");
+    bridge.wait_for(&id, "/tmp\r\n");
+    let mut capture = Capture::default();
+    capture.history = 100;
+    let (_, _, text) = bridge.read_text(&id, capture);
+    assert!(text.contains("first-42"), "{text:?}");
+    assert!(bridge.errors.is_empty(), "{:?}", bridge.errors);
+    drop(bridge);
+    server.clean_up(&prefix);
+}
+
+#[test]
+#[ignore = "needs the sshd container of `make e2e`"]
+fn a_terminal_the_server_lost_comes_back_over_its_stale_socket() {
+    a_terminal_the_server_lost_comes_back(false);
+}
+
+#[test]
+#[ignore = "needs the sshd container of `make e2e`"]
+fn a_terminal_the_server_lost_comes_back_when_its_socket_directory_is_gone() {
+    a_terminal_the_server_lost_comes_back(true);
 }

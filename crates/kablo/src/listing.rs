@@ -20,6 +20,7 @@ pub fn state_name(state: State) -> String {
         State::RUNNING => "running".to_owned(),
         State::ENDED => "ended".to_owned(),
         State::BROKEN => "broken".to_owned(),
+        State::SLEEPING => "sleeping".to_owned(),
         State(other) => format!("unknown({other})"),
     }
 }
@@ -112,7 +113,7 @@ pub fn table(statuses: &[Status], now: u64) -> String {
     ];
     let mut rows: Vec<[String; 10]> = vec![header.map(str::to_owned)];
     for status in statuses {
-        let unknown = status.state == State::BROKEN;
+        let unknown = matches!(status.state, State::BROKEN | State::SLEEPING);
         let dash = || "-".to_owned();
         rows.push([
             printable(status.id.as_str().as_bytes()),
