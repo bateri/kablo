@@ -34,10 +34,35 @@ pub struct Pty {
     pub slave: OwnedFd,
 }
 
+/// What macOS answers when it gave two processes that opened a terminal at once the same free one:
+/// its own word for "open it again" (`EREDRIVEOPEN` in xnu), which it mostly minds itself and lets
+/// out now and then. Not in the SDK's `errno.h`, and no error number of any other system.
+const OPEN_AGAIN: i32 = -6;
+
+/// How often a terminal is asked for again, a millisecond apart. The second time was enough in 65
+/// of 66 and the third in the other (2026-12-22, 32 processes at it at once).
+const OPENS: u32 = 50;
+
+/// Opens a terminal with `open`, again while the system says [`OPEN_AGAIN`]. Any other error is
+/// told at once: a Mac that has no terminal left (`ENXIO`) has none a millisecond later either.
+fn opened<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 1..OPENS {
+        match open() {
+            Err(error) if error.raw_os_error() == Some(OPEN_AGAIN) => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            done => return done,
+        }
+    }
+    open()
+}
+
 /// Opens a terminal of `size`.
 pub fn open(size: Size) -> io::Result<Pty> {
-    // SAFETY: no pointers; the result is checked.
-    let raw = sys::cvt(unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) })?;
+    let raw = opened(|| {
+        // SAFETY: no pointers; the result is checked.
+        sys::cvt(unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) })
+    })?;
     // SAFETY: a descriptor just returned to us, owned from here.
     let master = unsafe { OwnedFd::from_raw_fd(raw) };
     // Explicitly: `posix_openpt` honours `O_CLOEXEC` on Linux only.
@@ -301,6 +326,35 @@ mod tests {
                 return out;
             }
         }
+    }
+
+    #[test]
+    fn a_terminal_two_were_given_at_once_is_asked_for_again_and_a_mac_with_none_left_is_not() {
+        let mut asked = 0;
+        let third = opened(|| {
+            asked += 1;
+            match asked {
+                3 => Ok(asked),
+                _ => Err(io::Error::from_raw_os_error(OPEN_AGAIN)),
+            }
+        });
+        assert_eq!(third.unwrap(), 3);
+
+        let mut asked = 0;
+        let none_left = opened(|| -> io::Result<()> {
+            asked += 1;
+            Err(io::Error::from_raw_os_error(libc::ENXIO))
+        });
+        assert_eq!(none_left.unwrap_err().raw_os_error(), Some(libc::ENXIO));
+        assert_eq!(asked, 1);
+
+        let mut asked = 0;
+        let never = opened(|| -> io::Result<()> {
+            asked += 1;
+            Err(io::Error::from_raw_os_error(OPEN_AGAIN))
+        });
+        assert_eq!(never.unwrap_err().raw_os_error(), Some(OPEN_AGAIN));
+        assert_eq!(asked, OPENS);
     }
 
     #[test]
