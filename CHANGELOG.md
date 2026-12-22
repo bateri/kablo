@@ -45,6 +45,7 @@ section is not released.
 - **A program that ends at once is no longer reported as one that could not start**, on a busy Mac: a terminal opened for one failed with "cannot watch the program", and a command bateri ran failed with "No such process".
 - **Many terminals can be opened at once on a Mac.** One of them now and then failed with "cannot open a terminal: Unknown error: -6".
 - **What a program says last is no longer lost on a Mac.** A program that printed something and ended at once, such as a command that failed, now and then left an empty screen.
+- A program that gives its terminal a label as soon as it starts keeps it.
 
 ## [0.13.0] - 2026-12-14
 

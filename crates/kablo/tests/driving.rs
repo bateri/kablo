@@ -439,6 +439,29 @@ fn with_no_session_named_a_command_means_the_terminal_it_runs_in() {
     );
 }
 
+#[test]
+fn a_program_finds_its_own_label_from_its_first_moment_and_not_an_earlier_sessions() {
+    let mut env = Env::new();
+    for (label, asked) in [("asked", Some("the build")), ("not-asked", None)] {
+        // What a session of this name whose relay was killed left behind.
+        let file = env.dir.join(format!("{}.label", env.name(label)));
+        std::fs::write(&file, "an earlier one").unwrap();
+        // It reads the file and nothing else, so it does so before the relay is up.
+        let file = file.display().to_string();
+        let mut args = asked.map_or(Vec::new(), |text| vec!["--label", text]);
+        args.extend(["--", "/bin/cat", &file]);
+        let id = env.start(label, &args);
+        let mut client = env.connect(&id);
+        client.attach(0);
+        client.until("the end", |c| c.ended.is_some());
+        let seen = String::from_utf8_lossy(&client.data).into_owned();
+        match asked {
+            Some(text) => assert_eq!(seen, text),
+            None => assert!(seen.contains("No such file"), "{seen:?}"),
+        }
+    }
+}
+
 // --- ending a session, and saying which one this is ------------------------------
 
 #[test]

@@ -126,9 +126,17 @@ pub fn run(id: SessionId, dir: &Path) -> u8 {
         }
         Err(e) => return refuse(&mut control, &e.to_string()),
     };
-    let warden = match Warden::start(id, dir, &request, listener, &control) {
+    // The name is this session's from the bind on, and so is the file of its label: what an
+    // earlier session of the name left behind (a relay that was killed does not remove its own)
+    // goes, and what the request asks comes. Before the program, whose first act may be to give
+    // itself another. A label that cannot be written does not keep a session from starting: it is
+    // seen in its `status`, which says none.
+    let label = request.label.as_deref().unwrap_or_default();
+    let _ = sockdir::write_label(dir, &id, label);
+    let warden = match Warden::start(id.clone(), dir, &request, listener, &control) {
         Ok(warden) => warden,
         Err(why) => {
+            let _ = sockdir::remove_label(dir, &id);
             let _ = std::fs::remove_file(&path);
             return refuse(&mut control, &why);
         }

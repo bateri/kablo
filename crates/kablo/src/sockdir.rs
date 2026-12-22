@@ -111,7 +111,7 @@ pub fn session_ids(dir: &Path) -> io::Result<Vec<SessionId>> {
 /// The file is the whole truth about a label: the relay keeps none of its own
 /// and reads the file whenever it says how the session stands, so a label that
 /// is changed, or that is there when the relay is replaced, is seen at once and
-/// stays. It is made when a session is (see [`crate::launch::launch`]) and removed
+/// stays. It is made when a session is (see [`crate::warden::run`]) and removed
 /// when the session goes (the relay's last act), and its name does not end in
 /// `.sock`, so [`session_ids`] does not take it for a session.
 pub fn label_path(dir: &Path, id: &SessionId) -> PathBuf {

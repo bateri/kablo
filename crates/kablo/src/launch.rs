@@ -130,18 +130,7 @@ pub fn launch_without(
     unset: &[&str],
 ) -> Result<(), Failure> {
     let request = &as_asked(request, start_file)?;
-    start(dir, id, request, unset)?;
-    // The session is new, which is what only this knows: the file of a label
-    // that an earlier session of the same name left behind (a relay that was
-    // killed does not remove its own) is not this one's, and what the request
-    // asks is. It cannot be done sooner, since a session with this name that is
-    // there refuses to start and its label is its own; the moment between the
-    // relay answering and this is the one in which that file can be read as this
-    // session's. A label that cannot be written does not undo a session that is
-    // up: it is seen in its `status`, which says none.
-    let label = request.label.as_deref().unwrap_or_default();
-    let _ = sockdir::write_label(dir, id, label);
-    Ok(())
+    start(dir, id, request, unset)
 }
 
 /// The error the warden gives when the program of a session cannot be started, whatever the
