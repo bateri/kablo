@@ -10,7 +10,7 @@
 //! vector goes to `exec` as it is: no shell is asked to read a line made of it.
 //!
 //! The pipes this end holds are not blocking and are for the owner's `poll`.
-//! The program's end is learned from a descriptor too ([`sys::exit_watch`]), so
+//! The program's end is learned from a descriptor too ([`sys::child_exit_watch`]), so
 //! nothing waits for it and nothing asks again and again.
 //!
 //! A program is collected, once, by whoever holds it: [`Program::reap`] does it
@@ -126,14 +126,7 @@ pub fn start(command: &Command) -> io::Result<(Program, Pipes)> {
     for pipe in [&pipes.stdin, &pipes.stdout, &pipes.stderr] {
         sys::set_nonblocking(pipe.as_raw_fd())?;
     }
-    match sys::exit_watch(program.proc.id()) {
-        Ok(watch) => program.watch = Some(watch),
-        // A program that ended before it could be watched is not an error.
-        Err(e) => match program.proc.try_wait() {
-            Ok(Some(status)) => program.exit = Some(exit_of(status)),
-            _ => return Err(e),
-        },
-    }
+    program.watch = Some(sys::child_exit_watch(program.proc.id())?);
     Ok((program, pipes))
 }
 
@@ -302,6 +295,15 @@ mod tests {
             let mut set = [sys::want(program.watch_fd().unwrap(), libc::POLLIN)];
             sys::poll(&mut set, Some(Duration::from_millis(20))).unwrap();
             assert!(start.elapsed() < PATIENCE, "the program never ended");
+        }
+    }
+
+    #[test]
+    fn a_program_that_ends_at_once_was_started_all_the_same() {
+        // On macOS some of these are ending already when they are first looked at.
+        for _ in 0..200 {
+            let (mut program, _pipes) = start(&command(&["true"])).unwrap();
+            assert_eq!(finished(&mut program), Exit::Code(0));
         }
     }
 

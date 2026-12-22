@@ -350,7 +350,7 @@ impl Warden {
         // sees the program's end.
         drop(slave);
         let started = (|| {
-            let watch = sys::exit_watch(child.id())
+            let watch = sys::child_exit_watch(child.id())
                 .map_err(|e| format!("cannot watch the program: {e}"))?;
             let relay_exe =
                 std::env::current_exe().map_err(|e| format!("cannot find myself: {e}"))?;
@@ -446,7 +446,7 @@ impl Warden {
         let relay_child = sys::Proc::from_pid(relay_pid).map_err(|e| e.to_string())?;
         // The watch first and the look after it: a shell that ended while
         // nobody was watching waits as a zombie, and its exit is not lost.
-        let watch = sys::exit_watch(child.id()).ok();
+        let watch = sys::child_exit_watch(child.id()).ok();
         let ended = child
             .try_wait()
             .map_err(|e| format!("cannot look at the program: {e}"))?

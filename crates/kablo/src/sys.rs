@@ -829,6 +829,40 @@ pub fn exit_watch(pid: u32) -> io::Result<OwnedFd> {
     watch_exit(pid)
 }
 
+/// [`exit_watch`] for a child this process has not collected, which there is always something to
+/// watch of. macOS has no process of that number to watch from the moment the child starts to end,
+/// a little before it can be collected, so a program that ends at once would be one that cannot be
+/// watched: a thread waits for that one, and the descriptor is readable once it can be collected.
+pub fn child_exit_watch(pid: u32) -> io::Result<OwnedFd> {
+    match watch_exit(pid) {
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => watch_ending(pid),
+        watch => watch,
+    }
+}
+
+/// The reading end of a pipe that is closed once the child `pid` can be collected, which is left to
+/// the caller.
+fn watch_ending(pid: u32) -> io::Result<OwnedFd> {
+    let (ended, held) = pipe()?;
+    std::thread::Builder::new()
+        .name("child-exit".to_owned())
+        .spawn(move || {
+            let _held = held;
+            loop {
+                // SAFETY: an all-zero `siginfo_t` is a valid value of a plain C struct.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let options = libc::WEXITED | libc::WNOWAIT;
+                // SAFETY: `info` outlives the call; the result is checked.
+                let waited = cvt(unsafe { libc::waitid(libc::P_PID, pid, &raw mut info, options) });
+                // An error that is no interruption is a child that was collected meanwhile.
+                if !matches!(waited, Err(e) if e.kind() == io::ErrorKind::Interrupted) {
+                    return;
+                }
+            }
+        })?;
+    Ok(ended)
+}
+
 #[cfg(target_os = "macos")]
 fn watch_exit(pid: u32) -> io::Result<OwnedFd> {
     // SAFETY: no arguments; the result is checked.
@@ -1374,6 +1408,22 @@ mod tests {
         let ready = poll(&mut set, Some(Duration::from_secs(10))).unwrap();
         assert_eq!(ready, 1);
         assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_child_that_ended_before_it_was_watched_is_seen_to_end_and_left_to_collect() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let watch = child_exit_watch(child.id()).unwrap();
+        for _ in 0..2 {
+            let mut set = [want(watch.as_raw_fd(), libc::POLLIN)];
+            let ready = poll(&mut set, Some(Duration::from_secs(10))).unwrap();
+            assert_eq!(ready, 1, "and stays readable");
+        }
+        assert_eq!(child.wait().unwrap().code(), Some(7));
     }
 
     #[test]
