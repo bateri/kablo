@@ -143,8 +143,10 @@ by `KABLO_RUN_FILE`; otherwise kablo starts it after your shell's startup files,
 and the login shell follows when it ends. Every argument reaches the program as
 it was reported; none is read as shell text. `kablo list --json` shows the name
 of the program that will come back in `resume`, never its command. In a session
-of root no program comes back, only the terminal: there is no token, so that a
-program with fewer rights cannot leave a command that would run as root.
+of root the program comes back as root. One that you start there as another user
+cannot name itself to come back, but it can read the token if it is given your
+environment, and with it leave a command that runs as root: use `su -` or
+`sudo -u`, which give it none of yours, for a user or a program you do not trust.
 
 What is kept is in `~/.local/share/bateri/kept/<id>/`: how the session was
 started (the program, the environment variables the client added, the

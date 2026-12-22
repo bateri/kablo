@@ -26,8 +26,6 @@ const SH: [&str; 2] = ["--", "/bin/sh"];
 fn env() -> Env {
     let mut env = Env::new();
     env.set_var("KABLO_TEST_KEPT_AFTER_MS", "100");
-    // The Linux gate runs as root, whose terminals take no part.
-    env.set_var("KABLO_TEST_RESUME_AS_ROOT", "1");
     env
 }
 
@@ -97,10 +95,16 @@ impl Pane {
 
     /// Starts a background `sleep` in the terminal and returns its pid.
     fn sleeper(&mut self) -> u32 {
+        self.sleeper_by("")
+    }
+
+    /// The same, started by the command `starter`, which becomes it.
+    fn sleeper_by(&mut self, starter: &str) -> u32 {
         let from = self.conn.data.len();
         // No `!` before another character: an interactive bash reads it as history.
-        self.conn
-            .type_in("sleep 100 & echo pid$((0))=$! end$((0))\n");
+        self.conn.type_in(&format!(
+            "{starter} sleep 100 & echo pid$((0))=$! end$((0))\n"
+        ));
         self.conn.wait_for(" end0", from);
         let said = String::from_utf8_lossy(&self.conn.data[from..]).into_owned();
         let pid = said
@@ -498,14 +502,27 @@ fn the_token_is_in_no_file_and_an_inherited_one_is_not_passed_on() {
     }
 }
 
-/// Run as root by the Linux gate, and as somebody else everywhere else.
+/// Only root can start a program as another user: this is a test where the gate runs as root, as
+/// the Linux one does in its container.
+#[cfg(target_os = "linux")]
 #[test]
-fn a_terminal_of_root_is_given_no_token() {
-    let mut env = Env::new();
-    let pane = Pane::new(&mut env, "whose");
+fn a_program_that_root_runs_as_another_user_leaves_no_command_for_root() {
     // SAFETY: no arguments, cannot fail.
-    let root = unsafe { libc::geteuid() } == 0;
-    assert_eq!(pane.token.is_empty(), root);
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let mut env = env();
+    let mut pane = Pane::kept(&mut env, "rights");
+    let nobody = pane.sleeper_by("setpriv --reuid 65534 --regid 65534 --clear-groups");
+    pane.report(&set(nobody, now()));
+    assert_eq!(pane.resume(), None);
+    assert!(!record_file(&env, &pane.id).exists());
+    // One of root's own in the same terminal does.
+    let own = pane.sleeper();
+    pane.report(&set(own, now()));
+    assert_eq!(pane.resume().as_deref(), Some("sleep"));
+    kill(nobody);
+    kill(own);
 }
 
 #[test]

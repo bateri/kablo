@@ -557,15 +557,19 @@ which reaches a client unchanged, and judges each as the protocol says:
 - A report whose `mac` is not the SHA-256 of its body and the token, whose `time` differs
   from the server's clock by more than 60 seconds or is earlier than that of the last
   report accepted for the same `pid`, or that is longer than 16 KiB, is ignored: nothing
-  changes. A terminal has no token when it was started by a keeper from before this, when
-  there was no randomness to be had, or when the server runs as root: a program that has
-  the token and fewer rights than root could otherwise leave a command that runs as root.
+  changes. A terminal has no token when it was started by a keeper from before this, or
+  there was no randomness to be had.
 - A report that passes those and is malformed, or has a key in `need` that this server does
   not implement (it knows `pid`, `time`, `mac`, `argv`, `cwd`, `clear` and `need`), more
   than 256 arguments, a first argument that is neither a bare name nor an absolute path, a
   relative `cwd` or a control character, or whose `pid` is not a live process of the
   server's user with the terminal as its controlling terminal, is rejected, and takes the
   record of that `pid` with it.
+- A server of root takes reports as any other: that it runs there is the person's own
+  choice for that machine. So a program that was given the token and fewer rights than the
+  server's user, and gives the `pid` of another process, can leave a command that runs with
+  the rights of the server's user. What starts such a program takes `OSC7577_TOKEN` out of
+  its environment (`su -` does, and `sudo` without `-E`).
 - A terminal has one record, the last report accepted. `clear` removes its owner's record.
   Nothing else in the stream touches it (a reset, an erase, the alternate screen, the
   prompt marks).
