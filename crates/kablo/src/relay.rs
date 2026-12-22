@@ -75,9 +75,11 @@
 //! whose view sets `keep_after_end` is a program's reader on its way: what it
 //! shows may be read by another program a moment after it was told (`capture`,
 //! `wait`), so when such a client has been told (or another has, while it is
-//! attached and behind), delivery waits [`END_KEEP`] (counted from that moment,
-//! once) whoever else was told, and the warden's day is the most it can wait. The wait is a timer with a stop condition, it fires
-//! once and delivers, and without a client that asked it does not exist.
+//! connected and behind), delivery waits [`END_KEEP`] (counted from that moment,
+//! once) whoever else was told, and the warden's day is the most it can wait.
+//! Letting go of the terminal takes nothing back: a client that detached comes
+//! back for the rest. The wait is a timer with a stop condition, it fires once
+//! and delivers, and without a client that asked it does not exist.
 //!
 //! **Nothing is closed by silence.** A client that goes away takes only its
 //! own state with it; the session ends only on an explicit `terminate`
@@ -385,6 +387,10 @@ struct Client {
     out: Vec<u8>,
     sent: usize,
     attach: Option<Attach>,
+    /// Its last attach asked for the session to be kept for a while once it has been told the
+    /// program ended (`keep_after_end` in its view). It is the client's and not the attach's: one
+    /// that lets go comes back for what it was not given, also when the end was on its way.
+    keep_after_end: bool,
     /// The `ended` message was queued for this client.
     ended_queued: bool,
     /// Flush what is queued, then close.
@@ -441,14 +447,6 @@ impl Client {
     fn told(&self) -> bool {
         self.ended_queued && self.out.is_empty()
     }
-
-    /// It is attached as a client that asked for the session to be kept for a
-    /// while after it was told the program ended.
-    fn keeps(&self) -> bool {
-        self.attach
-            .as_ref()
-            .is_some_and(|attach| attach.keep_after_end)
-    }
 }
 
 /// A question about how the session stands. It is answered at the end of the
@@ -465,9 +463,6 @@ enum Question {
 struct Attach {
     /// The offset of the next byte owed.
     next: u64,
-    /// The client asked for the session to be kept for a while once it has been
-    /// told the program ended (`keep_after_end` in its view).
-    keep_after_end: bool,
     /// The client reads as fast as it can and wants every byte, so the terminal is not read
     /// while it is behind by more than half the ring (`every_byte` in its view).
     every_byte: bool,
@@ -1694,6 +1689,7 @@ impl Relay {
             out: Vec::new(),
             sent: 0,
             attach: None,
+            keep_after_end: false,
             ended_queued: false,
             closing: false,
             dead: false,
@@ -2077,12 +2073,12 @@ impl Relay {
             }
             client.attach = Some(Attach {
                 next: start,
-                keep_after_end: view.is_some_and(|view| view.keep_after_end),
                 every_byte: view.is_some_and(|view| view.every_byte),
                 waited_since: None,
                 name: view.and_then(|view| view.name),
                 picture,
             });
+            client.keep_after_end = view.is_some_and(|view| view.keep_after_end);
             client.ended_queued = false;
         }
         let session = Some(self.id.clone());
@@ -2826,7 +2822,7 @@ impl Relay {
             // The end of the shell has reached a client. Whether the session
             // may go now is `deliver_if_due`'s to say; a client that asked for
             // it to be kept starts the wait that holds it.
-            let keeps = client.keeps();
+            let keeps = client.keep_after_end;
             self.ended_told = true;
             if keeps {
                 self.keep.begin(Instant::now(), self.keep_for);
@@ -2878,7 +2874,7 @@ impl Relay {
     /// The end has to have reached a client. If one that asked for the session
     /// to be kept has been told, the time is the end of the wait it started,
     /// whoever else has been told and whether or not that client is still here:
-    /// the program it was for comes later. A client that asked and is attached
+    /// the program it was for comes later. A client that asked and is connected
     /// but has not been told yet (the program ended while its socket was full)
     /// is not left with nothing to read when another is told first: that
     /// telling starts the wait as well, so a connection that is behind holds the
@@ -2891,7 +2887,7 @@ impl Relay {
             && self
                 .clients
                 .iter()
-                .any(|client| !client.dead && !client.told() && client.keeps())
+                .any(|client| !client.dead && !client.told() && client.keep_after_end)
         {
             self.keep.begin(now, self.keep_for);
         }
@@ -4621,12 +4617,12 @@ mod tests {
             sent: 0,
             attach: Some(Attach {
                 next: 0,
-                keep_after_end: keeps,
                 every_byte: false,
                 waited_since: None,
                 name: None,
                 picture: None,
             }),
+            keep_after_end: keeps,
             ended_queued: false,
             closing: false,
             dead: false,
@@ -4748,6 +4744,33 @@ mod tests {
         relay.deliver_if_due(Instant::now());
         assert!(relay.delivered_sent);
     }
+    #[test]
+    fn a_client_that_asked_and_let_go_with_the_end_on_its_way_finds_the_session_when_it_comes_back()
+    {
+        let (mut relay, _slave) = ended_relay();
+        let (keeper, far) = client_of(true);
+        relay.clients.push(keeper);
+        // Its socket is full: the end waits behind what it has not read.
+        let mut filled = 0;
+        while let Ok(n) = (&relay.clients[0].sock).write(&[0; 4096]) {
+            filled += n;
+        }
+        relay.drive(0);
+        assert!(relay.clients[0].ended_queued && !relay.clients[0].out.is_empty());
+        // It lets go of the terminal (a pane that takes nothing for a moment), to come back for
+        // the rest, and what was on its way leaves.
+        relay.handle(0, Packet::about(relay.id.clone(), Message::Detach));
+        let mut taken = vec![0; filled];
+        (&far).read_exact(&mut taken).unwrap();
+        relay.drive(0);
+        assert!(relay.clients[0].told());
+        let now = Instant::now();
+        relay.deliver_if_due(now);
+        assert!(!relay.delivered_sent, "the session is kept for its return");
+        relay.deliver_if_due(now + END_KEEP + Duration::from_secs(1));
+        assert!(relay.delivered_sent, "and no longer than any other");
+    }
+
     /// The numbered lines `from..=to`, each ended the way a terminal ends one.
     fn rows(from: u32, to: u32) -> Vec<u8> {
         (from..=to)

@@ -918,10 +918,13 @@ time is the server's own and is not announced; a relay that is started again
 meanwhile (after it died; an ended session is not replaced by `upgrade`) forgets
 it, and the client that attaches again to the new one starts it afresh, so a
 session is kept a day at most all the same. A client of this kind that is
-attached but has not yet been sent `ended` (its connection is behind) when
+connected but has not yet been sent `ended` (its connection is behind) when
 another client is told starts the wait at that moment, so it is not left with
-nothing and does not hold the session for longer than the wait. A server from
-before the bit removes the session as soon as any client was told.
+nothing and does not hold the session for longer than the wait. A `detach` takes
+nothing back: what the client's last `attach` asked holds until its next one or
+until it leaves, so one that lets go while `ended` is on its way to it starts the
+wait too, and finds the session when it attaches again. A server from before the
+bit removes the session as soon as any client was told.
 
 **Closing.** A connection that closes, for any reason, ends no session. Only
 `terminate` does: a hang-up to the shell and its foreground process group, or
