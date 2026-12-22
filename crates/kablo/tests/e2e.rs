@@ -23,6 +23,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{Bridge, PATIENCE, rebuilt, same, signal, whole};
+use kablo_proto::program_status::base64_encode;
+use kablo_proto::sha256;
 use kablo_proto::v1::stream::{self, FailCode, MAX_WINDOW};
 use kablo_proto::v1::{Capture, ErrorCode, Exit, Message, NewSession, Size, State, View};
 
@@ -1214,4 +1216,122 @@ fn a_terminal_the_server_lost_comes_back_over_its_stale_socket() {
 #[ignore = "needs the sshd container of `make e2e`"]
 fn a_terminal_the_server_lost_comes_back_when_its_socket_directory_is_gone() {
     a_terminal_the_server_lost_comes_back(true);
+}
+
+/// The program says how it comes back (`OSC 7577`), the server goes down with everything it
+/// had but what it keeps, and the next client gets the terminal with the program in it.
+#[test]
+#[ignore = "needs the sshd container of `make e2e`"]
+fn a_program_comes_back_with_its_words_after_the_server_went_down() {
+    let server = server();
+    let prefix = prefix("resume");
+    let id = format!("{prefix}-0");
+    let (mut bridge, _) = server.bridge();
+    bridge.try_new(Some(&id), &[]).expect("a session");
+    bridge.attach(&id, 0);
+    bridge.send(Some(&id), Message::Keep(NewSession::default()));
+
+    // A program that says what it was started with and where, and the directory it is in.
+    bridge.type_in(
+        &id,
+        &format!(
+            "mkdir -p ~/{prefix}/work; printf '%s\\n' '#!/bin/sh' \
+             'printf \"%s\\0\" \"$0\" \"$@\" > ~/{prefix}/args' 'pwd > ~/{prefix}/dir' \
+             > ~/{prefix}/program; chmod +x ~/{prefix}/program; \
+             printf %s \"$OSC7577_TOKEN\" > ~/{prefix}/token; echo made$((0))\n"
+        ),
+    );
+    bridge.wait_for(&id, "made0\r\n");
+    let home = format!("/home/tester/{prefix}");
+    let token = server.exec("cat", &[&format!("{home}/token")]);
+    assert_eq!(token.len(), 43, "{token:?}");
+
+    let argv = [
+        format!("{home}/program"),
+        "$(touch ~/shell-read-it)".to_owned(),
+        "a; b".to_owned(),
+        String::new(),
+        "--c d".to_owned(),
+    ];
+    let words: Vec<String> = argv.iter().map(|w| base64_encode(w.as_bytes())).collect();
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // The shell itself is the program that reports: its pid is the session's.
+    let pid = bridge.status(&id).pid;
+    let body = format!(
+        "pid={pid}:time={time}:argv={}:cwd={}",
+        words.join(","),
+        base64_encode(format!("{home}/work").as_bytes())
+    );
+    let mac = sha256::hex(&sha256::sum(format!("{body}:{token}").as_bytes()));
+    bridge.type_in(
+        &id,
+        &format!("printf '\\033]7577;%s\\033\\\\' '{body}:mac={mac}'; echo said$((0))\n"),
+    );
+    bridge.wait_for(&id, "said0\r\n");
+    let start = Instant::now();
+    while bridge.status(&id).resume.is_none() {
+        assert!(start.elapsed() < PATIENCE, "the report was not taken");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(bridge);
+
+    // Down it goes: nothing gets to say anything, and the sockets are gone.
+    let shell = pid.to_string();
+    server.exec("pkill", &["-9", "-s", &shell]);
+    server.exec(
+        "pkill",
+        &["-9", "-f", &format!("kablo (warden|relay) --id {id}")],
+    );
+    let start = Instant::now();
+    while server.count(&format!("kablo (warden|relay) --id {id}")) > 0 {
+        assert!(start.elapsed() < PATIENCE, "it did not go down");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    server.exec("sh", &["-c", "rm -rf /tmp/kablo-$(id -u tester)"]);
+
+    let (mut bridge, _) = server.bridge();
+    let mut view = View::new(Size {
+        cols: 80,
+        rows: 24,
+        xpixel: 0,
+        ypixel: 0,
+    });
+    view.revive = true;
+    bridge.send(
+        Some(&id),
+        Message::Attach {
+            offset: 0,
+            view: Some(view),
+        },
+    );
+    bridge.until("attached", |b| {
+        b.sessions
+            .get(&id)
+            .is_some_and(|seen| !seen.attached.is_empty())
+    });
+    let start = Instant::now();
+    while server.exec("cat", &[&format!("{home}/dir")]).is_empty() {
+        assert!(start.elapsed() < PATIENCE, "the program did not come back");
+        bridge.pump(Duration::from_millis(100));
+    }
+    let expected: String = argv.iter().flat_map(|w| [w.as_str(), "\0"]).collect();
+    assert_eq!(server.exec("cat", &[&format!("{home}/args")]), expected);
+    assert_eq!(
+        server.exec("cat", &[&format!("{home}/dir")]),
+        format!("{home}/work\n")
+    );
+    assert!(
+        server
+            .exec("ls", &["/home/tester"])
+            .lines()
+            .all(|line| line != "shell-read-it")
+    );
+    // And the login shell after it.
+    bridge.type_in(&id, "echo after$((1+1))\n");
+    bridge.wait_for(&id, "after2\r\n");
+    drop(bridge);
+    server.clean_up(&prefix);
 }

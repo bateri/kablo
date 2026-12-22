@@ -848,6 +848,14 @@ pub struct NewSession {
     /// and the bateri app of a program it starts; the app's plain shell pane and its ssh keeper
     /// do not. `None`: not said, as before, and so is a value this version does not know.
     pub program: Option<ProgramEnd>,
+    /// For `keep`: the shell this request starts brings a program back itself. When the
+    /// terminal is started again and its program left a resume record, the shell is given
+    /// `KABLO_RUN_FILE`, a file with the command, one argument a line, which it reads and
+    /// removes. Without this the server starts the program.
+    pub takes_resume: bool,
+    /// For `keep`: the terminal is started again only while a program of it has a resume
+    /// record. Without one it is not listed, and a client that attaches to it finds nothing.
+    pub only_resume: bool,
 }
 
 mod new_key {
@@ -860,6 +868,8 @@ mod new_key {
     pub const LABEL: u16 = 7;
     pub const WAIT_FOR_CLIENT: u16 = 8;
     pub const PROGRAM: u16 = 9;
+    pub const TAKES_RESUME: u16 = 10;
+    pub const ONLY_RESUME: u16 = 11;
 }
 
 impl NewSession {
@@ -929,6 +939,12 @@ impl NewSession {
         if let Some(end) = self.program {
             w.put_u8(new_key::PROGRAM, end.to_byte());
         }
+        if self.takes_resume {
+            w.put_u8(new_key::TAKES_RESUME, 1);
+        }
+        if self.only_resume {
+            w.put_u8(new_key::ONLY_RESUME, 1);
+        }
         Ok(w.finish())
     }
 
@@ -958,6 +974,10 @@ impl NewSession {
                 new_key::PROGRAM => {
                     new.program = ProgramEnd::from_byte(tlv::read_u8(value, "program")?)
                 }
+                new_key::TAKES_RESUME => {
+                    new.takes_resume = tlv::read_u8(value, "takes resume")? != 0
+                }
+                new_key::ONLY_RESUME => new.only_resume = tlv::read_u8(value, "only resume")? != 0,
                 _ => {}
             }
         }

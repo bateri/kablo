@@ -905,6 +905,7 @@ impl Relay {
                     // keeper and the shell before the signal that stops this relay comes.
                     if self.is_orphaned() {
                         self.write_kept();
+                        self.take_reports();
                     }
                     self.forget_label();
                     self.forget_marks();
@@ -914,6 +915,8 @@ impl Relay {
                     // the screen has: nothing more is parsed now.
                     self.write_left();
                     self.leave_screen();
+                    // Read up to where the screen was left: the next relay starts after it.
+                    self.take_reports();
                 }
                 // The screen is left as far as it has read, and every byte of the journal
                 // that a client was shown is at or below `answered` already: parsing what is
@@ -2214,6 +2217,10 @@ impl Relay {
             self.heed_stop();
         }
         self.keep_resume();
+        // The terminal is kept now, so what comes back with it is told.
+        if self.resume.record().is_some() {
+            self.settle.arm(Instant::now());
+        }
     }
 
     /// Takes back the resume record kept with the terminal, if there is one.
@@ -2236,16 +2243,15 @@ impl Relay {
         let Some(reports) = self.core.take_reports() else {
             return;
         };
-        // Nothing runs in a terminal whose program ended.
-        if self.exit.is_some() {
-            return;
-        }
         let Some(now) = sys::unix_now() else {
             return;
         };
+        // In a terminal whose program ended, only the record's owner still has a say: what
+        // it wrote before it went.
+        let ended = self.exit.is_some();
         let mut changed = false;
         for body in reports {
-            changed |= self.resume.report(&body, now);
+            changed |= self.resume.report(&body, now, ended);
         }
         if changed {
             self.keep_resume();
@@ -2286,6 +2292,8 @@ impl Relay {
             return;
         };
         self.write_kept();
+        // Writing what is shown read the rest, and with it what a program said last.
+        self.take_reports();
         sys::release_signals(&STOP_SIGNALS);
         sys::raise(signal);
     }
@@ -2640,6 +2648,7 @@ impl Relay {
         if let Some(dir) = self.directory() {
             let _ = sockdir::take_marks(&dir, &self.id);
             sockdir::remove_screen(&dir, &self.id);
+            sockdir::remove_run(&dir, &self.id);
         }
     }
 

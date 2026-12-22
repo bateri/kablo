@@ -234,7 +234,7 @@ impl Store {
 
     /// What is told of the terminal `id` that sleeps, kept as `record` says.
     pub(crate) fn status_of_sleeping(&self, id: SessionId, record: &Record) -> Status {
-        let resume = self.resume_record(&id).ok().flatten();
+        let resume = self.recent_resume(&id);
         let mut status = asleep(id, record);
         status.resume = resume.map(|resume| resume.name);
         status
@@ -259,6 +259,9 @@ impl Store {
             .filter(|id| !listed.iter().any(|status| &status.id == id))
             .filter_map(|id| {
                 let record = self.of(sockets, &id).ok()??;
+                if !self.lists(&id, &record) {
+                    return None;
+                }
                 UnixStream::connect(sockdir::socket_path(sockets, &id))
                     .is_err()
                     .then(|| self.status_of_sleeping(id, &record))
@@ -281,6 +284,39 @@ impl Store {
             self.remove(id);
         }
         asleep
+    }
+
+    /// The program that comes back when terminal `id` is started again: its resume record,
+    /// unless it is old or the report named a directory that is gone.
+    pub(crate) fn comes_back(&self, id: &SessionId) -> Option<resume::Record> {
+        self.recent_resume(id).filter(|program| {
+            !program.cwd_said || program.cwd.as_deref().is_some_and(sys::is_enterable)
+        })
+    }
+
+    /// The resume record of terminal `id`, unless neither the report nor the terminal is
+    /// newer than [`STALE`]. What a list says: it does not look at the program's directory,
+    /// which can be on a filesystem that does not answer.
+    pub(crate) fn recent_resume(&self, id: &SessionId) -> Option<resume::Record> {
+        let program = self.resume_record(id).ok()??;
+        // A program that reported long ago in a terminal that was written to lately is not
+        // old.
+        let reported = SystemTime::UNIX_EPOCH + Duration::from_secs(program.time);
+        let last = self.written(id).map_or(reported, |at| at.max(reported));
+        (!is_stale(last, SystemTime::now())).then_some(program)
+    }
+
+    /// Whether the sleeping terminal of `record` is one a client is told of: one that is kept
+    /// for its program only is not there without a record to bring it back.
+    pub(crate) fn lists(&self, id: &SessionId, record: &Record) -> bool {
+        !record.request.only_resume || self.recent_resume(id).is_some()
+    }
+
+    /// Takes the resume record of terminal `id` away, so that it is used once. `false` when
+    /// it could not be: it is not used then.
+    pub(crate) fn take_resume(&self, id: &SessionId) -> bool {
+        self.dir(id)
+            .is_some_and(|dir| std::fs::remove_file(dir.join(RESUME)).is_ok())
     }
 
     /// The resume record of terminal `id`; `Ok(None)` when there is none.

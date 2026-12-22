@@ -609,6 +609,20 @@ fn messages() -> Vec<(&'static str, Packet)> {
                 new.history = Some(10_000);
             }))),
         ),
+        (
+            "keep_takes_resume",
+            work(Message::Keep(with(NewSession::default(), |new| {
+                new.takes_resume = true;
+            }))),
+        ),
+        (
+            "keep_only_resume",
+            work(Message::Keep(with(NewSession::default(), |new| {
+                new.argv = vec![b"claude".to_vec()];
+                new.program = Some(v1::ProgramEnd::Closes);
+                new.only_resume = true;
+            }))),
+        ),
         ("drop_input", work(Message::DropInput)),
         (
             "screen_text",

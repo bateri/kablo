@@ -184,6 +184,29 @@ fn write_whole(
     written
 }
 
+/// The file a shell reads the command it brings back from.
+pub fn run_path(dir: &Path, id: &SessionId) -> PathBuf {
+    dir.join(format!("{id}.run"))
+}
+
+/// Writes the command `argv`, one argument a line (none has a control character in it), for
+/// the shell of session `id` to read and remove.
+pub fn write_run(dir: &Path, id: &SessionId, argv: &[Vec<u8>]) -> io::Result<PathBuf> {
+    let mut bytes = Vec::new();
+    for word in argv {
+        bytes.extend_from_slice(word);
+        bytes.push(b'\n');
+    }
+    let path = run_path(dir, id);
+    write_whole(dir, &path, "run", id, &bytes)?;
+    Ok(path)
+}
+
+/// Takes away a command that was not read.
+pub fn remove_run(dir: &Path, id: &SessionId) {
+    let _ = std::fs::remove_file(run_path(dir, id));
+}
+
 /// Takes away the label of session `id` in `dir`; one that is not there is
 /// taken away already.
 pub fn remove_label(dir: &Path, id: &SessionId) -> io::Result<()> {

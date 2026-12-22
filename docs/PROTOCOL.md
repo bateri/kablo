@@ -164,6 +164,8 @@ at the server's default size.
 | 7 | text | `label`: the session's label, at most 64 bytes (below); empty is none |
 | 8 | u32 | `wait`: how many milliseconds the session keeps the terminal's questions for its first client, at most 10000 (Questions nobody answers, below); none or 0 means they are answered at once |
 | 9 | u8 | `program`: the argument vector is a program somebody asked for, and the terminal ends with it (1) or carries on with the user's login shell after it (2); none, 0 or a value not listed means the command says nothing of the kind |
+| 10 | u8 | `takes_resume`: in `keep`, 1 says the shell this request starts brings a program back itself (*Program resume*, below) |
+| 11 | u8 | `only_resume`: in `keep`, 1 says the terminal is started again only while it has a program resume record: without one it is not listed as sleeping, and an `attach` that asks for it to be started is told there is no such session |
 
 The command is an argument vector, **never a shell string**, and a server never
 builds a command line out of it. No argument, name, value or directory may
@@ -573,6 +575,32 @@ loses nothing. A relay that starts anew reads it again and watches the owner by 
 start time. For a kept terminal it is written to `resume`, beside `request` and `screen`, as
 it is accepted and removed, readable by the user alone, and it goes wherever the rest of the
 terminal's record goes.
+
+**Bringing a program back.** When a kept terminal is started again (`revive`), the server
+reads the record, removes it and only then starts anything: a program is brought back once, a
+start that fails is not tried again, and the program reports again once it runs. A record
+does not count when the report named a `cwd` that is not there any more, or when neither the
+report nor the terminal's files are newer than thirty days. The program is started in the
+record's directory, with the environment the kept request names and a new token. A list of
+sleeping sessions does not look at the directory, so it can name a program that will not come.
+
+- A request that said `takes_resume` and is for a shell (no `program`) is started as it was
+  kept, with `KABLO_RUN_FILE` set to the path of a file in the socket directory, readable by
+  the user alone, that holds the command: every argument followed by a newline, none holding
+  one, an empty argument an empty line. The shell takes the variable out of its environment
+  at once, so that nothing it starts finds it, and at its first prompt reads the file,
+  removes it and runs the command as a job of its own, in the directory it was started in
+  whatever its startup files did since: the first argument is a program,
+  found on `PATH` or given by its absolute path, never an alias, a function or a builtin, and
+  no argument is read as shell text. The server removes a file nobody read when the terminal
+  ends.
+- Otherwise the server starts the program. The user's shell (`sh`, `bash`, `zsh`, `dash`,
+  `ash`, `ksh`, `mksh`, `fish`) runs its startup files as a login, interactive shell and
+  hands over to `sh` with the command as arguments. When the program ends the terminal
+  carries on with the login shell, unless the kept request's `program` is 1, where it ends
+  with it. A shell the server does not know runs no startup files first: `sh` runs the
+  program with what the server has. There is no shell above the program that could take it
+  back, so it cannot be suspended.
 
 **Sleeping sessions.** A session whose record is there and whose processes are not (the
 machine restarted, or they were killed) sleeps. An `attach` with bit 5 of its view's flags
@@ -1347,8 +1375,8 @@ and the app. The program is the *sender*, the app is the bridge's *client*.
 - What `keep` and the flag of `forget` added is of this kind: a new kind (0x15) and a
   new byte of flags, with fixtures of their own. A server from before skips `keep`, and
   a `forget` with the byte is an ordinary `forget` to it.
-- What program resume added is of this kind: key 23 of `status` and key 12 of `state`,
-  with fixtures of their own.
+- What program resume added is of this kind: key 23 of `status`, key 12 of `state`, and
+  keys 10 and 11 of `new` and `keep`, with fixtures of their own.
 - What `watch` and `activity` added is of this kind: a new kind (0x14) and new keys,
   with fixtures of their own. A reader from before skips both, so it reads every
   message it read and no more; a server from before skips `watch` and answers none, and

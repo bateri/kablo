@@ -499,3 +499,56 @@ fn a_line_over_the_limit_does_not_take_the_file_past_it() {
     write(&screen);
     assert!(scratch.bytes().len() <= SCREEN_LIMIT + 100);
 }
+
+#[test]
+fn a_program_comes_back_while_it_or_its_terminal_is_new_and_its_directory_is_there() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let scratch = Scratch::new("comes-back");
+    let p1 = id("p1");
+    scratch.store.put_request(&p1, &record_of(42)).unwrap();
+    let long_ago = SystemTime::now() - STALE - Duration::from_secs(60);
+    let reported = |time: SystemTime, cwd: &str, cwd_said| resume::Record {
+        pid: 1,
+        started: 1,
+        name: b"claude".to_vec(),
+        argv: vec![b"claude".to_vec()],
+        cwd: Some(cwd.into()),
+        cwd_said,
+        time: time.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+    };
+    let age_the_terminal = |at: SystemTime| {
+        let request = scratch.store.dir(&p1).unwrap().join(REQUEST);
+        let file = std::fs::File::options().write(true).open(request).unwrap();
+        file.set_modified(at).unwrap();
+    };
+    let comes_back = |record: &resume::Record| {
+        scratch.store.put_resume(&p1, Some(record)).unwrap();
+        scratch.store.comes_back(&p1).is_some()
+    };
+
+    // An old report of a terminal in use, and a new one of a terminal that was not written
+    // for long.
+    assert!(comes_back(&reported(long_ago, "/tmp", true)));
+    age_the_terminal(long_ago);
+    assert!(comes_back(&reported(SystemTime::now(), "/tmp", true)));
+    assert!(!comes_back(&reported(long_ago, "/tmp", true)));
+
+    // A directory the report named must be there; one the system said need not.
+    age_the_terminal(SystemTime::now());
+    assert!(!comes_back(&reported(
+        SystemTime::now(),
+        "/nowhere/at/all",
+        true
+    )));
+    assert!(comes_back(&reported(
+        SystemTime::now(),
+        "/nowhere/at/all",
+        false
+    )));
+
+    // Once.
+    assert!(scratch.store.take_resume(&p1));
+    assert!(!scratch.store.take_resume(&p1));
+    assert!(scratch.store.comes_back(&p1).is_none());
+}

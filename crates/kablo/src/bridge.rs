@@ -559,10 +559,12 @@ impl Bridge {
                                 .ok();
                         }
                     }
-                    (Some((store, record)), Message::Status) => outgoing.push(Packet::about(
-                        id.clone(),
-                        Message::StatusReply(store.status_of_sleeping(id.clone(), &record)),
-                    )),
+                    (Some((store, record)), Message::Status) if store.lists(id, &record) => {
+                        outgoing.push(Packet::about(
+                            id.clone(),
+                            Message::StatusReply(store.status_of_sleeping(id.clone(), &record)),
+                        ))
+                    }
                     (Some((store, mut record)), Message::Keep(request)) => {
                         let directory = record.request.cwd.take();
                         record.request = request.clone();

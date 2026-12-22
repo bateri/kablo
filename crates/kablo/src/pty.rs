@@ -188,6 +188,9 @@ pub(crate) fn spawn_with_token(
     };
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
+    // Only a request that starts a terminal again names a command to bring back: what this
+    // process inherited is of another terminal.
+    command.env_remove(resume::RUN_FILE_VAR);
     for (name, value) in &request.env {
         command.env(OsStr::from_bytes(name), OsStr::from_bytes(value));
     }
@@ -247,7 +250,7 @@ pub const INHERITED_SIGNALS: [libc::c_int; 10] = [
 
 /// The shell to run when the request names no program: its own `SHELL`, the
 /// keeper's, the user's passwd entry, `/bin/sh`.
-fn login_shell(request_env: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn login_shell(request_env: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let named =
         |value: &[u8]| (!value.is_empty() && value.first() == Some(&b'/')).then(|| value.to_vec());
     if let Some((_, value)) = request_env.iter().rev().find(|(name, _)| name == b"SHELL")

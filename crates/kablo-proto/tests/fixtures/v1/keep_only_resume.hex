@@ -1,0 +1,9 @@
+# keep "work": the pane of a program, kept only while there is something to bring back
+15                                  # kind 0x15: keep
+00                                  # channel 0: terminal session
+04                                  # session id length 4
+00 00 00 1a                         # payload length 26
+77 6f 72 6b                         # session id "work"
+00 01 00 00 00 06 63 6c 61 75 64 65  # argv: "claude"
+00 09 00 00 00 01 01  # program: the terminal ends with it
+00 0b 00 00 00 01 01  # only resume

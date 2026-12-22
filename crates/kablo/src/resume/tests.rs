@@ -98,7 +98,11 @@ fn every_row_of_the_protocols_invalid_reports_does_what_the_row_says() {
         "pid=74877:time=1795543200:argv=bnZpbQ==:cwd=cHJvamVjdA==",
         "pid=74877:time=1795543200:argv=bnZpbQ==:need=later",
     ] {
-        assert_eq!(at(body), Verdict::Rejected(Some(74877)), "{body}");
+        assert_eq!(
+            at(body),
+            Verdict::Rejected(Some(74877), 1_795_543_200),
+            "{body}"
+        );
     }
 }
 
@@ -136,7 +140,7 @@ fn the_time_has_a_window_on_both_sides() {
 #[test]
 fn the_body_is_read_strictly_once_it_is_verified() {
     let rejected = |body: &str, owner: Option<u32>| {
-        assert_eq!(at(body), Verdict::Rejected(owner), "{body}");
+        assert_eq!(at(body), Verdict::Rejected(owner, 1_795_543_200), "{body}");
     };
     let head = "pid=7:time=1795543200";
     // A pair that is malformed, a key that repeats, a value that does not fit.
@@ -201,7 +205,7 @@ fn a_command_of_the_most_arguments_is_taken_and_one_more_is_not() {
     };
     assert!(matches!(report(64), Verdict::Accepted(_)));
     assert!(matches!(report(256), Verdict::Accepted(_)));
-    assert_eq!(report(257), Verdict::Rejected(Some(7)));
+    assert_eq!(report(257), Verdict::Rejected(Some(7), 1_795_543_200));
 }
 
 #[test]

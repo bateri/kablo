@@ -11,6 +11,7 @@
 
 mod common;
 
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use common::*;
 use kablo_proto::program_status::base64_encode;
 use kablo_proto::sha256;
-use kablo_proto::v1::{Capture, Message, NewSession, Status};
+use kablo_proto::v1::{Capture, ErrorCode, Message, NewSession, ProgramEnd, Size, Status, View};
 
 const SH: [&str; 2] = ["--", "/bin/sh"];
 
@@ -58,8 +59,12 @@ impl Pane {
     }
 
     fn keep(&mut self) {
+        self.keep_as(|request| request.argv = vec![b"/bin/sh".to_vec()]);
+    }
+
+    fn keep_as(&mut self, change: impl FnOnce(&mut NewSession)) {
         let mut request = NewSession::default();
-        request.argv = vec![b"/bin/sh".to_vec()];
+        change(&mut request);
         self.conn.send(Message::Keep(request));
         // A status is answered after the keep has been taken.
         let _ = self.conn.status();
@@ -297,6 +302,14 @@ fn a_rejected_report_takes_the_record_of_its_owner_and_an_ignored_one_does_not()
     pane.report(&format!("pid={sleeper}:time={}:clear=1", at - 10));
     pane.report(&format!("pid={shell}:time={at}:clear=1"));
     assert_eq!(pane.resume().as_deref(), Some("sleep"));
+    // A report the server does not take is ignored when it is earlier than the accepted one:
+    // one printed again from saved output takes nothing.
+    pane.report(&format!(
+        "pid={sleeper}:time={}:argv={}",
+        at - 10,
+        base64_encode(b"./x")
+    ));
+    assert_eq!(pane.resume().as_deref(), Some("sleep"));
     // Rejected for another owner: nothing of this one goes.
     pane.report(&format!(
         "pid={shell}:time={at}:argv={}",
@@ -310,6 +323,40 @@ fn a_rejected_report_takes_the_record_of_its_owner_and_an_ignored_one_does_not()
     ));
     assert_eq!(pane.resume(), None);
     assert!(!record_file(&env, &pane.id).exists());
+}
+
+#[test]
+fn what_an_owner_said_before_it_went_is_taken_when_it_is_read_after() {
+    let mut env = env();
+    let mut pane = Pane::kept(&mut env, "last");
+    let sleeper = pane.sleeper();
+    pane.report(&set(sleeper, now()));
+    let file = record_file(&env, &pane.id);
+    let later = signed(
+        &format!(
+            "pid={sleeper}:time={}:argv={},{}",
+            now(),
+            base64_encode(b"sleep"),
+            base64_encode(b"222")
+        ),
+        &pane.token,
+    );
+    // Printed once the owner is gone, as a report that is read late is.
+    pane.run(
+        &format!(
+            "kill {sleeper}; wait {sleeper}; printf '\\033]7577;%s\\033\\\\' '{later}'; echo late$((0))\n"
+        ),
+        "late0\r\n",
+    );
+    let _ = pane.conn.read_text(Capture::default());
+    assert_eq!(pane.resume().as_deref(), Some("sleep"));
+    let kept = std::fs::read(&file).unwrap();
+    assert!(
+        kept.windows(3).any(|w| w == b"222"),
+        "the earlier command stayed"
+    );
+    // Its owner is gone all the same.
+    wait("the record to go", || !file.exists());
 }
 
 #[test]
@@ -490,4 +537,518 @@ fn a_relay_and_a_warden_that_are_replaced_keep_the_token() {
     // A terminal opened again after this one gets a token of its own.
     let next = Pane::new(&mut env, "next");
     assert_ne!(next.token, pane.token);
+}
+
+#[test]
+fn what_a_program_says_as_the_machine_goes_down_is_kept() {
+    let mut env = env();
+    let mut pane = Pane::kept(&mut env, "down");
+    let sleeper = pane.sleeper();
+    let relay = env.find("relay", &pane.id).expect("a relay");
+    let signal = |signal| {
+        // SAFETY: a signal to a process this test started.
+        assert_eq!(unsafe { libc::kill(relay.cast_signed(), signal) }, 0);
+    };
+    let written = env.home.join("written");
+    let signed = signed(&set(sleeper, now()), &pane.token);
+    pane.conn.type_in(&format!(
+        "sleep 0.5; printf '\\033]7577;%s\\033\\\\' '{signed}'; : > '{}'\n",
+        written.display()
+    ));
+    // What the shell was typed is on its way; the relay reads nothing of what it answers until
+    // the signal is there too.
+    std::thread::sleep(Duration::from_millis(200));
+    signal(libc::SIGSTOP);
+    wait("the report to be written", || written.exists());
+    assert!(!record_file(&env, &pane.id).exists());
+    // The keeper goes too, as in a shutdown: a relay it started again would read the report
+    // from the journal.
+    kill(env.find("warden", &pane.id).expect("a warden"));
+    signal(libc::SIGTERM);
+    signal(libc::SIGCONT);
+    wait("the record", || record_file(&env, &pane.id).exists());
+}
+
+// Starting a terminal again.
+
+/// The `attach` of a client that wants a sleeping terminal started.
+fn reviving() -> Message {
+    let mut view = View::new(Size {
+        cols: 80,
+        rows: 24,
+        xpixel: 0,
+        ypixel: 0,
+    });
+    view.revive = true;
+    Message::Attach {
+        offset: 0,
+        view: Some(view),
+    }
+}
+
+/// Ends every process of terminal `id` at once, as a machine that goes down does, and takes
+/// the sockets with it.
+fn switch_off(env: &Env, id: &str) {
+    let all = env.processes();
+    let mut ours: Vec<u32> = ["warden", "relay"]
+        .iter()
+        .filter_map(|role| env.find(role, id))
+        .collect();
+    loop {
+        let below: Vec<u32> = all
+            .iter()
+            .filter(|(pid, parent, _)| ours.contains(parent) && !ours.contains(pid))
+            .map(|&(pid, _, _)| pid)
+            .collect();
+        if below.is_empty() {
+            break;
+        }
+        ours.extend(below);
+    }
+    for &pid in &ours {
+        kill(pid);
+    }
+    wait("the processes to end", || {
+        ours.iter()
+            .all(|&pid| unsafe { libc::kill(pid.cast_signed(), 0) } != 0)
+    });
+    // The sockets, their locks and marks; this test's home is under the same directory and
+    // stays.
+    for entry in std::fs::read_dir(&env.dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path != env.home {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+/// Starts the sleeping terminal `id` and waits until it is attached to.
+fn wake(bridge: &mut Bridge, id: &str) {
+    bridge.send(Some(id), reviving());
+    bridge.until("attached", |b| {
+        b.sessions
+            .get(id)
+            .is_some_and(|seen| !seen.attached.is_empty())
+    });
+}
+
+fn count(data: &[u8], what: &[u8]) -> usize {
+    data.windows(what.len()).filter(|w| *w == what).count()
+}
+
+/// Reads from `id` for a moment, answering what a shell asks of its terminal when it starts
+/// (fish waits to hear). `answered` is how much was answered before.
+fn attend(bridge: &mut Bridge, id: &str, answered: &mut [usize; 2]) {
+    let asked: [(&[u8], &[u8]); 2] = [(b"\x1b[0c", b"\x1b[?62;22c"), (b"\x1b[6n", b"\x1b[1;1R")];
+    bridge.pump(Duration::from_millis(20));
+    let data = bridge.seen(id).data.clone();
+    for ((question, reply), answered) in asked.iter().zip(answered) {
+        while count(&data, question) > *answered {
+            *answered += 1;
+            bridge.send(Some(id), Message::Input(reply.to_vec()));
+        }
+    }
+}
+
+/// Waits for `answer` in what `id` wrote after `from`.
+fn hear(bridge: &mut Bridge, id: &str, from: usize, answer: &str) {
+    let mut answered = [0; 2];
+    // What was asked before `from` was answered then.
+    let before = bridge.seen(id).data[..from].to_vec();
+    answered[0] = count(&before, b"\x1b[0c");
+    answered[1] = count(&before, b"\x1b[6n");
+    let start = Instant::now();
+    loop {
+        attend(bridge, id, &mut answered);
+        let data = &bridge.seen(id).data;
+        if count(&data[from..], answer.as_bytes()) > 0 {
+            return;
+        }
+        assert!(
+            start.elapsed() < PATIENCE,
+            "no {answer:?} in {:?}",
+            String::from_utf8_lossy(data)
+        );
+    }
+}
+
+/// Types `text` at `id` and waits for `answer`.
+fn say(bridge: &mut Bridge, id: &str, text: &str, answer: &str) {
+    let from = bridge.seen(id).data.len();
+    bridge.send(Some(id), Message::Input(text.as_bytes().to_vec()));
+    hear(bridge, id, from, answer);
+}
+
+/// The shell answers: what is typed is not in the answer.
+fn say_after(bridge: &mut Bridge, id: &str) {
+    say(bridge, id, "printf 'af%s\\n' ter\n", "after");
+}
+
+/// A directory of this test's, by the name the system says it has.
+fn place(env: &Env, name: &str) -> PathBuf {
+    let path = env.home.join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::canonicalize(path).unwrap()
+}
+
+/// A script of this test's, where `switch_off` leaves it.
+fn tool(env: &Env, name: &str, body: &str) -> PathBuf {
+    let path = env.home.join(name);
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// The program that is brought back: it says what it was started with, where, and whether its
+/// record is still there, then does `then`.
+fn program(env: &Env, id: &str, then: &str) -> PathBuf {
+    tool(
+        env,
+        "comes-back",
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\0' \"$0\" \"$@\" > \"$HOME/ran.args\"\n\
+             pwd -P > \"$HOME/ran.dir\"\n\
+             if [ -e '{}' ]; then echo present; else echo gone; fi > \"$HOME/ran.record\"\n\
+             echo run >> \"$HOME/ran.count\"\n\
+             {then}\n",
+            record_file(env, id).display()
+        ),
+    )
+}
+
+/// What `program` is reported with: words a shell that read them would act on.
+fn words(program: &Path) -> [Vec<u8>; 5] {
+    [
+        program.as_os_str().as_bytes().to_vec(),
+        b"$(touch \"$HOME/ran.shell\")".to_vec(),
+        b"a; b".to_vec(),
+        Vec::new(),
+        b"--c d".to_vec(),
+    ]
+}
+
+/// A report of `pid` that comes back as `argv` in `cwd`.
+fn comes_back_as(pid: u32, argv: &[Vec<u8>], cwd: &Path) -> String {
+    let argv: Vec<String> = argv.iter().map(|word| base64_encode(word)).collect();
+    format!(
+        "pid={pid}:time={}:argv={}:cwd={}",
+        now(),
+        argv.join(","),
+        base64_encode(cwd.as_os_str().as_bytes())
+    )
+}
+
+/// A terminal kept as `keep` says, whose program reported `program` in `work`.
+fn reported(
+    env: &mut Env,
+    label: &str,
+    then: &str,
+    keep: impl FnOnce(&mut NewSession),
+) -> (String, Vec<Vec<u8>>, PathBuf) {
+    let work = place(env, "work");
+    let mut pane = Pane::new(env, label);
+    pane.keep_as(keep);
+    let script = program(env, &pane.id, then);
+    let argv = words(&script);
+    let sleeper = pane.sleeper();
+    pane.report(&comes_back_as(sleeper, &argv, &work));
+    let file = record_file(env, &pane.id);
+    wait("the record", || file.exists());
+    (pane.id.clone(), argv.to_vec(), work)
+}
+
+fn shell_of(shell: &Path) -> impl FnOnce(&mut NewSession) {
+    let shell = shell.as_os_str().as_bytes().to_vec();
+    move |request| request.env.push((b"SHELL".to_vec(), shell))
+}
+
+fn ran(env: &Env, what: &str) -> Vec<u8> {
+    std::fs::read(env.home.join(format!("ran.{what}"))).unwrap_or_default()
+}
+
+fn joined(argv: &[Vec<u8>], by: u8) -> Vec<u8> {
+    argv.iter()
+        .flat_map(|word| word.iter().copied().chain([by]))
+        .collect()
+}
+
+fn brought_back_by(shell: &str) {
+    let mut env = env();
+    // Startup files that move elsewhere: the program still starts where it was. (A zsh with no
+    // startup file asks to make one.)
+    std::fs::create_dir_all(env.home.join(".config/fish")).unwrap();
+    for file in [
+        ".zshrc",
+        ".bash_profile",
+        ".profile",
+        ".config/fish/config.fish",
+    ] {
+        std::fs::write(env.home.join(file), "cd /\n").unwrap();
+    }
+    let shell = match shell {
+        // A shell kablo does not know.
+        "other" => tool(
+            &env,
+            "other-shell",
+            "#!/bin/sh\necho OTHER \"$@\"\nexec /bin/sh\n",
+        ),
+        path => PathBuf::from(path),
+    };
+    let (id, argv, work) = reported(&mut env, "back", "", shell_of(&shell));
+    switch_off(&env, &id);
+
+    let mut bridge = Bridge::start(&env);
+    wake(&mut bridge, &id);
+    wait_while(&mut bridge, &id, "the program", || {
+        !ran(&env, "count").is_empty()
+    });
+    assert_eq!(ran(&env, "args"), joined(&argv, 0), "{}", shell.display());
+    assert_eq!(
+        ran(&env, "dir"),
+        [work.as_os_str().as_bytes(), b"\n"].concat()
+    );
+    assert_eq!(ran(&env, "record"), b"gone\n");
+    assert!(
+        !env.home.join("ran.shell").exists(),
+        "a word was read as shell text"
+    );
+    // Then the login shell.
+    say_after(&mut bridge, &id);
+    if shell.ends_with("other-shell") {
+        // It may have said so before the client came: the screen has it either way.
+        let (_, _, text) = bridge.read_text(&id, Capture::default());
+        assert!(text.contains("OTHER -l"), "{text:?}");
+    }
+    assert_eq!(bridge.status(&id).resume, None);
+}
+
+#[test]
+fn a_program_comes_back_under_sh_with_its_words_as_they_were() {
+    brought_back_by("/bin/sh");
+}
+
+#[test]
+fn a_program_comes_back_under_bash() {
+    brought_back_by("/bin/bash");
+}
+
+#[test]
+fn a_program_comes_back_under_zsh() {
+    if Path::new("/bin/zsh").exists() {
+        brought_back_by("/bin/zsh");
+    }
+}
+
+#[test]
+fn a_program_comes_back_under_fish() {
+    let fish = [
+        "/opt/homebrew/bin/fish",
+        "/usr/local/bin/fish",
+        "/usr/bin/fish",
+    ];
+    if let Some(fish) = fish.into_iter().find(|path| Path::new(path).exists()) {
+        brought_back_by(fish);
+    }
+}
+
+#[test]
+fn a_program_comes_back_under_a_shell_that_is_not_known() {
+    brought_back_by("other");
+}
+
+#[test]
+fn a_program_is_brought_back_once() {
+    let mut env = env();
+    let (id, _, _) = reported(
+        &mut env,
+        "once",
+        "exec sleep 100",
+        shell_of(Path::new("/bin/sh")),
+    );
+    switch_off(&env, &id);
+    let mut bridge = Bridge::start(&env);
+    wake(&mut bridge, &id);
+    wait_while(&mut bridge, &id, "the program", || {
+        !ran(&env, "count").is_empty()
+    });
+    // It dies before it has said anything of coming back again.
+    drop(bridge);
+    switch_off(&env, &id);
+    let mut bridge = Bridge::start(&env);
+    wake(&mut bridge, &id);
+    say_after(&mut bridge, &id);
+    assert_eq!(ran(&env, "count"), b"run\n");
+}
+
+#[test]
+fn a_shell_that_takes_the_command_is_given_it_as_a_file() {
+    let mut env = env();
+    env.set_var("KABLO_RUN_FILE", "/nowhere/of/another/terminal");
+    let shell = shell_of(Path::new("/bin/sh"));
+    let (id, argv, work) = reported(&mut env, "taken", "", |request| {
+        shell(request);
+        request.takes_resume = true;
+    });
+    switch_off(&env, &id);
+    let mut bridge = Bridge::start(&env);
+    wake(&mut bridge, &id);
+    say(
+        &mut bridge,
+        &id,
+        "cp \"$KABLO_RUN_FILE\" \"$HOME/run\"; echo \"$KABLO_RUN_FILE\" > \"$HOME/at\"; \
+         pwd -P > \"$HOME/ran.dir\"; printf 'af%s\\n' ter\n",
+        "after",
+    );
+    assert_eq!(
+        std::fs::read(env.home.join("run")).unwrap(),
+        joined(&argv, b'\n')
+    );
+    let at = env.dir.join(format!("{id}.run"));
+    assert_eq!(
+        std::fs::read_to_string(env.home.join("at")).unwrap(),
+        format!("{}\n", at.display())
+    );
+    assert_eq!(
+        std::fs::metadata(&at).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        ran(&env, "dir"),
+        [work.as_os_str().as_bytes(), b"\n"].concat()
+    );
+    assert!(ran(&env, "count").is_empty(), "kablo started it too");
+    assert!(!record_file(&env, &id).exists());
+
+    // Nobody read the file: it goes with the terminal.
+    bridge.send(Some(&id), Message::Terminate { force: true });
+    wait_while(&mut bridge, &id, "the file to go", || !at.exists());
+}
+
+#[test]
+fn a_terminal_started_again_has_a_token_of_its_own() {
+    let mut env = env();
+    let work = place(&env, "work");
+    let mut pane = Pane::new(&mut env, "token");
+    pane.keep_as(shell_of(Path::new("/bin/sh")));
+    let before = pane.token.clone();
+    let id = pane.id.clone();
+    let file = record_file(&env, &id);
+    wait("the request", || file.with_file_name("request").exists());
+    drop(pane);
+    switch_off(&env, &id);
+
+    let mut bridge = Bridge::start(&env);
+    wake(&mut bridge, &id);
+    say(
+        &mut bridge,
+        &id,
+        "printf %s \"$OSC7577_TOKEN\" > \"$HOME/new\"; sleep 100 & echo $! > \"$HOME/pid\"; \
+         printf 'af%s\\n' ter\n",
+        "after",
+    );
+    let after = std::fs::read_to_string(env.home.join("new")).unwrap();
+    assert_ne!(before, after);
+    let pid: u32 = std::fs::read_to_string(env.home.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let body = comes_back_as(pid, &[b"sleep".to_vec(), b"100".to_vec()], &work);
+    for (token, kept) in [(&before, false), (&after, true)] {
+        let signed = signed(&body, token);
+        say(
+            &mut bridge,
+            &id,
+            &format!("printf '\\033]7577;%s\\033\\\\' '{signed}'; printf 'do%s\\n' ne-{kept}\n"),
+            &format!("done-{kept}"),
+        );
+        // A look at the screen has it read all of what was written.
+        let _ = bridge.read_text(&id, Capture::default());
+        assert_eq!(bridge.status(&id).resume.is_some(), kept);
+    }
+}
+
+#[test]
+fn a_program_whose_directory_is_gone_does_not_come_back() {
+    let mut env = env();
+    let (id, _, work) = reported(&mut env, "gone", "", shell_of(Path::new("/bin/sh")));
+    switch_off(&env, &id);
+    std::fs::remove_dir(&work).unwrap();
+    let mut bridge = Bridge::start(&env);
+    wake(&mut bridge, &id);
+    say_after(&mut bridge, &id);
+    assert!(ran(&env, "count").is_empty());
+}
+
+#[test]
+fn a_pane_that_ends_with_its_program_comes_back_with_it() {
+    let mut env = env();
+    let shell = shell_of(Path::new("/bin/sh"));
+    let (id, argv, work) = reported(&mut env, "closes", "exit 7", |request| {
+        shell(request);
+        request.argv = vec![b"/bin/sh".to_vec()];
+        request.program = Some(ProgramEnd::Closes);
+        request.only_resume = true;
+    });
+    switch_off(&env, &id);
+    let mut bridge = Bridge::start(&env);
+    let listed = bridge.list();
+    assert_eq!(
+        listed[0].resume.as_deref(),
+        Some(&b"sleep"[..]),
+        "{listed:?}"
+    );
+    wake(&mut bridge, &id);
+    wait_while(&mut bridge, &id, "the end", || {
+        !ran(&env, "count").is_empty()
+    });
+    bridge.until("the end of the terminal", |b| {
+        b.sessions.get(&id).is_some_and(|s| s.ended.is_some())
+    });
+    assert_eq!(ran(&env, "args"), joined(&argv, 0));
+    assert_eq!(
+        ran(&env, "dir"),
+        [work.as_os_str().as_bytes(), b"\n"].concat()
+    );
+}
+
+#[test]
+fn a_pane_that_ends_with_its_program_is_not_started_without_a_record() {
+    let mut env = env();
+    let mut pane = Pane::new(&mut env, "none");
+    pane.keep_as(|request| {
+        request.argv = vec![b"/bin/sh".to_vec()];
+        request.program = Some(ProgramEnd::Closes);
+        request.only_resume = true;
+    });
+    let id = pane.id.clone();
+    let request = record_file(&env, &id).with_file_name("request");
+    wait("the request", || request.exists());
+    drop(pane);
+    switch_off(&env, &id);
+    let mut bridge = Bridge::start(&env);
+    assert_eq!(bridge.list(), Vec::new());
+    bridge.send(Some(&id), Message::Status);
+    assert_eq!(bridge.next_error().1, ErrorCode::UNKNOWN_SESSION);
+    bridge.send(Some(&id), reviving());
+    let (session, code, _) = bridge.next_error();
+    assert_eq!(
+        (session.as_deref(), code),
+        (Some(id.as_str()), ErrorCode::UNKNOWN_SESSION)
+    );
+    assert!(request.exists(), "the record of the terminal was removed");
+}
+
+/// Reads from `id`, answering what its shell asks, until `done`.
+fn wait_while(bridge: &mut Bridge, id: &str, what: &str, done: impl Fn() -> bool) {
+    let mut answered = [0; 2];
+    let start = Instant::now();
+    while !done() {
+        attend(bridge, id, &mut answered);
+        if start.elapsed() >= PATIENCE {
+            let data = String::from_utf8_lossy(&bridge.seen(id).data).into_owned();
+            panic!("timed out waiting for {what}: {:?} {data:?}", bridge.errors);
+        }
+    }
 }

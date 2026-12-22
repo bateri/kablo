@@ -130,13 +130,24 @@ Nothing of a session outlives a restart of the machine: its processes end with
 it. A client can ask kablo to keep a session (`keep`, which bateri does), and
 a kept one can be started again afterwards: it has the same id, a new shell in
 the directory the old one was last in, and above it the screen and history the
-old one showed. Programs that were running are not brought back. Until a
-client asks for it, `kablo list` shows such a session as `sleeping`;
-`kablo end ID` removes it.
+old one showed. Until a client asks for it, `kablo list` shows such a session
+as `sleeping`; `kablo end ID` removes it.
+
+A program that was running comes back only if it said how, with the Program
+Resume Protocol (`OSC 7577`): the first program of every terminal gets a token
+in `OSC7577_TOKEN`, and a program of the terminal that signs a report with it
+gives the command that brings it back. kablo keeps that command with a kept
+session and runs it, once, when the session is started again, in the directory
+it was reported from. A shell that takes it itself is given it in a file named
+by `KABLO_RUN_FILE`; otherwise kablo starts it after your shell's startup files,
+and the login shell follows when it ends. Every argument reaches the program as
+it was reported; none is read as shell text. `kablo list --json` shows the name
+of the program that will come back in `resume`, never its command.
 
 What is kept is in `~/.local/share/bateri/kept/<id>/`: how the session was
 started (the program, the environment variables the client added, the
-directory) and its screen and history as text. It is written ten seconds after
+directory), its screen and history as text, and the command a program reported,
+if one did. It is written ten seconds after
 output, when the last client leaves and when kablo is told to stop, so a crash
 of the machine can lose the last seconds. It never holds the alternate screen
 (a full-screen program), pictures, the clipboard, or the line being typed at a
@@ -238,6 +249,12 @@ them. It is spoken over its standard input and output ([docs/PROTOCOL.md](docs/P
 
 ## Security
 
+- A program can say how to bring it back after a restart (`OSC 7577`). The
+  report must be signed with the token of its terminal and name a process of
+  yours in that terminal, so printed text, `cat` of a file and a remote host
+  cannot make one. The command is kept in a file only you can read; it may hold
+  secrets. Anything that runs as you can read the token from the environment of
+  a program of the terminal, and can already run what it likes as you.
 - Sessions live in a directory only you can use: `/tmp/kablo-<uid>/`, mode
   0700, owned by you. Anything else is refused, not repaired. Every
   connection to a session's socket is checked for the uid of the process on

@@ -12,7 +12,7 @@
 //! a moment after its owner exits while the terminal lives on.
 
 use std::io::Read as _;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use kablo_proto::program_status::{base64_decode, base64_encode};
@@ -20,6 +20,10 @@ use kablo_proto::sha256::{self, Sha256};
 use kablo_proto::tlv;
 
 use crate::{procinfo, sys};
+
+/// The variable that names the file with the command a shell brings back, when the request
+/// said its shell takes it.
+pub(crate) const RUN_FILE_VAR: &str = "KABLO_RUN_FILE";
 
 /// The variable the first program of a terminal is given the token in.
 pub(crate) const TOKEN_VAR: &str = "OSC7577_TOKEN";
@@ -105,7 +109,7 @@ enum Verdict {
     /// Not from a sender that knows the token, or old: nothing happens.
     Ignored,
     /// From one that does, and not accepted: what is kept for the owner it names goes.
-    Rejected(Option<u32>),
+    Rejected(Option<u32>, u64),
     Accepted(Report),
 }
 
@@ -150,7 +154,7 @@ fn read(body: &[u8], token: &Token, now: u64) -> Verdict {
         .filter(|&pid| pid <= i32::MAX as u32);
     match parse(signed, owner, time) {
         Some(report) => Verdict::Accepted(report),
-        None => Verdict::Rejected(owner),
+        None => Verdict::Rejected(owner, time),
     }
 }
 
@@ -351,6 +355,12 @@ fn owner(pid: u32, terminal: Option<u64>) -> Option<u64> {
     sys::started_at(pid)
 }
 
+/// Whether the process a watch is of has exited.
+fn has_fired(watch: &OwnedFd) -> bool {
+    let mut set = [sys::want(watch.as_raw_fd(), libc::POLLIN)];
+    sys::poll(&mut set, Some(Duration::ZERO)).is_ok_and(|ready| ready > 0)
+}
+
 /// The record of one terminal and what is waited for around it.
 pub(crate) struct Resume {
     token: Option<Token>,
@@ -397,25 +407,33 @@ impl Resume {
         }
     }
 
-    /// Reads one report, `now` being the clock's seconds. `true` when the record changed.
-    pub(crate) fn report(&mut self, body: &[u8], now: u64) -> bool {
+    /// Reads one report, `now` being the clock's seconds and `ended` that the terminal's
+    /// program has ended. `true` when the record changed.
+    pub(crate) fn report(&mut self, body: &[u8], now: u64, ended: bool) -> bool {
         let Some(token) = &self.token else {
             return false;
         };
-        let report = match read(body, token, now) {
-            Verdict::Ignored => return false,
-            Verdict::Rejected(pid) => return pid.is_some_and(|pid| self.drop_of(pid)),
-            Verdict::Accepted(report) => report,
+        let verdict = read(body, token, now);
+        let (pid, time) = match &verdict {
+            Verdict::Accepted(report) => (report.pid, report.time),
+            Verdict::Rejected(Some(pid), time) => (*pid, *time),
+            Verdict::Ignored | Verdict::Rejected(None, _) => return false,
         };
         // Earlier than what was accepted for this owner: ignored, not rejected.
-        if self
-            .seen
-            .iter()
-            .any(|&(pid, at)| pid == report.pid && report.time < at)
-        {
+        if self.seen.iter().any(|&(p, at)| p == pid && time < at) {
             return false;
         }
+        if ended && self.record.as_ref().is_none_or(|record| record.pid != pid) {
+            return false;
+        }
+        let Verdict::Accepted(report) = verdict else {
+            return self.drop_of(pid);
+        };
         let Some(started) = owner(report.pid, self.terminal) else {
+            // Read after its sender went: what the owner said while it was there.
+            if self.is_gone(report.pid) {
+                return self.last_word(report, now);
+            }
             return self.drop_of(report.pid);
         };
         self.note(report.pid, report.time, now);
@@ -438,6 +456,38 @@ impl Resume {
             time: report.time,
         });
         self.watch_owner(report.pid);
+        true
+    }
+
+    /// Whether `pid` is the record's owner and it has exited.
+    fn is_gone(&self, pid: u32) -> bool {
+        self.record.as_ref().is_some_and(|record| record.pid == pid)
+            && (self.gone_at.is_some()
+                || match &self.watch {
+                    Some(watch) => has_fired(watch),
+                    None => !sys::process_exists(pid),
+                })
+    }
+
+    /// Takes a report of an owner that exited since it sent it. The record goes a moment
+    /// later as it would have, unless the terminal ends first.
+    fn last_word(&mut self, report: Report, now: u64) -> bool {
+        self.note(report.pid, report.time, now);
+        let Ask::Set { argv, cwd } = report.ask else {
+            return self.drop_of(report.pid);
+        };
+        let Some(record) = &mut self.record else {
+            return false;
+        };
+        record.cwd_said = cwd.is_some();
+        if cwd.is_some() {
+            record.cwd = cwd;
+        }
+        record.argv = argv;
+        record.time = report.time;
+        self.watch = None;
+        self.gone_at
+            .get_or_insert_with(|| Instant::now() + OWNER_GONE_AFTER);
         true
     }
 
@@ -498,8 +548,12 @@ impl Resume {
         self.watch.as_ref().map(AsFd::as_fd)
     }
 
-    /// The owner exited.
+    /// The watch said the owner exited. The record may have another owner since the watch
+    /// was waited on, so it is asked again.
     pub(crate) fn owner_exited(&mut self) {
+        if !self.watch.as_ref().is_some_and(has_fired) {
+            return;
+        }
         self.watch = None;
         self.gone_at = Some(Instant::now() + OWNER_GONE_AFTER);
     }

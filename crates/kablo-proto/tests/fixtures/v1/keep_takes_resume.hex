@@ -1,0 +1,7 @@
+# keep "work": the shell that is started again takes a program that comes back itself
+15                                  # kind 0x15: keep
+00                                  # channel 0: terminal session
+04                                  # session id length 4
+00 00 00 07                         # payload length 7
+77 6f 72 6b                         # session id "work"
+00 0a 00 00 00 01 01  # takes resume
