@@ -340,7 +340,7 @@ impl Warden {
             _ => pty::DEFAULT_SIZE,
         };
         let pty = pty::open(size).map_err(|e| format!("cannot open a terminal: {e}"))?;
-        let token = Token::new();
+        let token = Token::for_terminal();
         let mut child =
             pty::spawn_with_token(&pty.slave, request, token.as_ref().map(Token::as_str))
                 .and_then(sys::Proc::new)

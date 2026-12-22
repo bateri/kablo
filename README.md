@@ -142,7 +142,9 @@ it was reported from. A shell that takes it itself is given it in a file named
 by `KABLO_RUN_FILE`; otherwise kablo starts it after your shell's startup files,
 and the login shell follows when it ends. Every argument reaches the program as
 it was reported; none is read as shell text. `kablo list --json` shows the name
-of the program that will come back in `resume`, never its command.
+of the program that will come back in `resume`, never its command. In a session
+of root no program comes back, only the terminal: there is no token, so that a
+program with fewer rights cannot leave a command that would run as root.
 
 What is kept is in `~/.local/share/bateri/kept/<id>/`: how the session was
 started (the program, the environment variables the client added, the

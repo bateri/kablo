@@ -557,8 +557,9 @@ which reaches a client unchanged, and judges each as the protocol says:
 - A report whose `mac` is not the SHA-256 of its body and the token, whose `time` differs
   from the server's clock by more than 60 seconds or is earlier than that of the last
   report accepted for the same `pid`, or that is longer than 16 KiB, is ignored: nothing
-  changes. A terminal has no token when it was started by a keeper from before this, or
-  there was no randomness to be had.
+  changes. A terminal has no token when it was started by a keeper from before this, when
+  there was no randomness to be had, or when the server runs as root: a program that has
+  the token and fewer rights than root could otherwise leave a command that runs as root.
 - A report that passes those and is malformed, or has a key in `need` that this server does
   not implement (it knows `pid`, `time`, `mac`, `argv`, `cwd`, `clear` and `need`), more
   than 256 arguments, a first argument that is neither a bare name nor an absolute path, a

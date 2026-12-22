@@ -28,6 +28,10 @@ pub(crate) const RUN_FILE_VAR: &str = "KABLO_RUN_FILE";
 /// The variable the first program of a terminal is given the token in.
 pub(crate) const TOKEN_VAR: &str = "OSC7577_TOKEN";
 
+/// The variable a test sets to give a terminal of root a token all the same: the Linux gate runs
+/// as root in its container.
+const AS_ROOT_VAR: &str = "KABLO_TEST_RESUME_AS_ROOT";
+
 /// How long after the owner of a record exited the record goes, when the terminal lives on:
 /// a shutdown can end a program just before its terminal, and nothing would be left to bring back.
 pub(crate) const OWNER_GONE_AFTER: Duration = Duration::from_secs(2);
@@ -53,6 +57,18 @@ impl std::fmt::Debug for Token {
 }
 
 impl Token {
+    /// The token of a terminal that starts now. One of root has none: a program that kept the
+    /// token and has fewer rights than root (a tool that switches user and keeps the
+    /// environment) could otherwise leave a command that runs as root after a restart. The
+    /// protocol asks for the same.
+    pub(crate) fn for_terminal() -> Option<Token> {
+        let root = sys::effective_uid() == 0;
+        if root && std::env::var_os(AS_ROOT_VAR).is_none() {
+            return None;
+        }
+        Token::new()
+    }
+
     /// A new token of 32 random bytes, 43 characters; `None` when there is no randomness to
     /// be had, and then the terminal has none.
     pub(crate) fn new() -> Option<Token> {

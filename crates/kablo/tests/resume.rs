@@ -26,6 +26,8 @@ const SH: [&str; 2] = ["--", "/bin/sh"];
 fn env() -> Env {
     let mut env = Env::new();
     env.set_var("KABLO_TEST_KEPT_AFTER_MS", "100");
+    // The Linux gate runs as root, whose terminals take no part.
+    env.set_var("KABLO_TEST_RESUME_AS_ROOT", "1");
     env
 }
 
@@ -494,6 +496,16 @@ fn the_token_is_in_no_file_and_an_inherited_one_is_not_passed_on() {
             file.display()
         );
     }
+}
+
+/// Run as root by the Linux gate, and as somebody else everywhere else.
+#[test]
+fn a_terminal_of_root_is_given_no_token() {
+    let mut env = Env::new();
+    let pane = Pane::new(&mut env, "whose");
+    // SAFETY: no arguments, cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    assert_eq!(pane.token.is_empty(), root);
 }
 
 #[test]
