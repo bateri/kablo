@@ -44,6 +44,7 @@ section is not released.
 - **The last output of a program is not lost to a pane that fell behind.** When a program ended just as bateri let go of a pane too busy to take its output, the terminal was removed before the pane came back for the rest.
 - **A program that ends at once is no longer reported as one that could not start**, on a busy Mac: a terminal opened for one failed with "cannot watch the program", and a command bateri ran failed with "No such process".
 - **Many terminals can be opened at once on a Mac.** One of them now and then failed with "cannot open a terminal: Unknown error: -6".
+- **What a program says last is no longer lost on a Mac.** A program that printed something and ended at once, such as a command that failed, now and then left an empty screen.
 
 ## [0.13.0] - 2026-12-14
 

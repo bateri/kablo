@@ -284,6 +284,9 @@ struct Warden {
     /// The directory of the session's socket.
     dir: PathBuf,
     master: OwnedFd,
+    /// What keeps the shell's last words until they are read ([`pty::hold`]). Let go of when
+    /// the shell has ended and before it is made to.
+    held: Option<OwnedFd>,
     journal: Journal,
     listener: UnixListener,
     child: sys::Proc,
@@ -340,14 +343,15 @@ impl Warden {
             _ => pty::DEFAULT_SIZE,
         };
         let pty = pty::open(size).map_err(|e| format!("cannot open a terminal: {e}"))?;
+        let held = pty::hold(pty.master.as_fd());
         let token = Token::new();
         let mut child =
             pty::spawn_with_token(&pty.slave, request, token.as_ref().map(Token::as_str))
                 .and_then(sys::Proc::new)
                 .map_err(|e| format!("cannot start the program: {e}"))?;
         let pty::Pty { master, slave } = pty;
-        // Our copy of the slave must go: while it is open the master never
-        // sees the program's end.
+        // The copy the program was given must go: what is kept of the program's side is
+        // `held`, and only where the master sees the program's end all the same.
         drop(slave);
         let started = (|| {
             let watch = sys::child_exit_watch(child.id())
@@ -360,6 +364,7 @@ impl Warden {
         let (watch, relay_exe, control) = match started {
             Ok(started) => started,
             Err(why) => {
+                drop(held);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(why);
@@ -373,6 +378,7 @@ impl Warden {
             id,
             dir: dir.to_path_buf(),
             master,
+            held,
             journal,
             listener,
             child,
@@ -454,6 +460,12 @@ impl Warden {
         if watch.is_none() && !ended {
             return Err("cannot watch the program".to_owned());
         }
+        // The earlier image's went with it, and one before it may have held none.
+        let held = if ended {
+            None
+        } else {
+            pty::hold(master.as_fd())
+        };
         let path = |bytes: Vec<u8>| PathBuf::from(std::ffi::OsString::from_vec(bytes));
         // A relay that has been serving is not a young one: if it dies soon
         // after the renewal, that is not a strike.
@@ -477,6 +489,7 @@ impl Warden {
             id,
             dir: path(dir),
             master,
+            held,
             journal,
             listener,
             child,
@@ -628,6 +641,7 @@ impl Warden {
     /// The shell exited: collect it and tell the relays that have the session.
     fn on_child_exit(&mut self) {
         self.watch = None;
+        self.held = None;
         // A session whose shell has ended is left as it is.
         self.renew_pending = false;
         let exit = match self.child.wait() {
@@ -655,6 +669,8 @@ impl Warden {
         if self.exit.is_some() {
             return;
         }
+        // Whether anybody reads what it says on its way out or not, it is to end.
+        self.held = None;
         let signal = if force { libc::SIGKILL } else { libc::SIGHUP };
         if let Some(group) = sys::foreground_group(self.master.as_fd()) {
             let _ = sys::kill_group(group, signal);
@@ -666,6 +682,7 @@ impl Warden {
 
     /// The session cannot start: end the shell that was started.
     fn kill_shell(&mut self) {
+        self.held = None;
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.watch = None;

@@ -581,6 +581,8 @@ fn list_and_attach_take_only_what_they_know() {
 /// just before it exited is lost with the last close.
 struct Tty {
     master: std::os::fd::OwnedFd,
+    /// What the program says last is not lost while this is open (`kablo::pty::hold`).
+    held: Option<std::os::fd::OwnedFd>,
     child: std::process::Child,
     /// Everything the terminal has shown.
     seen: Vec<u8>,
@@ -609,9 +611,11 @@ impl Tty {
                 env.home.as_os_str().as_encoded_bytes().to_vec(),
             ),
         ];
+        let held = kablo::pty::hold(pty.master.as_fd());
         let child = kablo::pty::spawn(&pty.slave, &request).unwrap();
         Tty {
             master: pty.master,
+            held,
             child,
             seen: Vec::new(),
         }
@@ -666,6 +670,7 @@ impl Tty {
 
 impl Drop for Tty {
     fn drop(&mut self) {
+        self.held = None;
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

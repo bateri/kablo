@@ -5,6 +5,7 @@ mod common;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{Conn, Env, PATIENCE};
@@ -569,6 +570,53 @@ fn pause(pid: u32) {
 fn resume(pid: u32) {
     // SAFETY: as in `pause`.
     unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+}
+
+/// Starts a program that waits for a word, says it and ends at once: `cat` of a fifo, which is
+/// the one returned. Not a shell: one opens its terminal once more for itself, and macOS keeps
+/// what such a session said last whoever holds what.
+fn start_one_that_waits_for_its_last_word(env: &mut Env, label: &str) -> (String, PathBuf) {
+    let fifo = env.dir.join(format!("{label}.fifo"));
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.is_ok_and(|status| status.success()), "a fifo");
+    let id = env.start(label, &["--", "/bin/cat", &fifo.display().to_string()]);
+    (id, fifo)
+}
+
+/// The program is given its word while `relay`, the session's, does not read: the word is there
+/// when it does.
+fn says_its_last_word_to_nobody(env: &Env, id: &str, relay: u32, fifo: &Path) {
+    let mut client = env.connect(id);
+    client.attach(0);
+    pause(relay);
+    assert!(std::fs::write(fifo, "last word\n").is_ok(), "the word");
+    // Longer than macOS keeps what a program that has ended left in a terminal nobody holds
+    // (0.6 s).
+    std::thread::sleep(Duration::from_millis(1500));
+    resume(relay);
+    client.until("the end", |c| c.ended.is_some());
+    assert_eq!(client.ended, Some(Exit::Code(0)));
+    assert_eq!(String::from_utf8_lossy(&client.data), "last word\r\n");
+}
+
+#[test]
+fn what_a_program_says_last_is_not_lost_when_it_is_read_late() {
+    let mut env = Env::new();
+    let (id, fifo) = start_one_that_waits_for_its_last_word(&mut env, "last-word");
+    let relay = env.find("relay", &id).expect("a relay");
+    says_its_last_word_to_nobody(&env, &id, relay, &fifo);
+}
+
+#[test]
+fn what_a_program_says_last_is_not_lost_under_a_warden_that_was_renewed() {
+    let mut env = Env::new();
+    let (id, fifo) = start_one_that_waits_for_its_last_word(&mut env, "last-word-renewed");
+    let newer = env.newer_kablo("last-word");
+    let said = env.kablo().arg("upgrade").arg(&id).arg(&newer).output();
+    assert!(said.unwrap().status.success());
+    env.warden_running(&id, &newer);
+    let relay = env.find("relay", &id).expect("a relay");
+    says_its_last_word_to_nobody(&env, &id, relay, &fifo);
 }
 
 #[test]

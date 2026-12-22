@@ -145,6 +145,14 @@ fn slave_name(master: impl AsFd) -> io::Result<std::ffi::CString> {
 /// An error means the program's side could not be opened or flushed because it is gone,
 /// and then nobody is left to read anything.
 pub fn drop_unread_input(master: BorrowedFd<'_>) -> io::Result<()> {
+    let slave = own_slave(master)?;
+    // SAFETY: `slave` is an open terminal.
+    sys::cvt(unsafe { libc::tcflush(slave.as_raw_fd(), libc::TCIFLUSH) }).map(drop)
+}
+
+/// The program's side of the terminal of `master`, opened again for this process alone: it
+/// becomes nobody's controlling terminal, and neither its opening nor its closing waits.
+fn own_slave(master: BorrowedFd<'_>) -> io::Result<OwnedFd> {
     let name = slave_name(master)?;
     // SAFETY: `name` is a C string for the call.
     let raw = sys::cvt(unsafe {
@@ -153,10 +161,33 @@ pub fn drop_unread_input(master: BorrowedFd<'_>) -> io::Result<()> {
             libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     })?;
-    // SAFETY: a descriptor just returned to us, owned from here (closed on return).
-    let slave = unsafe { OwnedFd::from_raw_fd(raw) };
-    // SAFETY: `slave` is an open terminal.
-    sys::cvt(unsafe { libc::tcflush(slave.as_raw_fd(), libc::TCIFLUSH) }).map(drop)
+    // SAFETY: a descriptor just returned to us, owned from here.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+/// What the keeper of `master` holds for as long as the program lives, so that what the program
+/// says last is read: the program's side of the terminal, on macOS.
+///
+/// macOS throws away what a terminal still has for its master when the last descriptor of the
+/// program's side closes. A program that writes and exits at once closes it itself, and its last
+/// words were lost in one of a hundred on a quiet Mac and in one of fifteen on a busy one
+/// (2026-12-22); a shell opens its terminal once more for itself and loses none. With this one
+/// open the program's own is not the last, and the system keeps the program from ending until
+/// what it wrote has been read: its end is seen after its output.
+///
+/// So it is let go of before the program is made to end: a program whose output nobody reads
+/// does not end while this is held, killed or not. When the program has ended there is nothing
+/// left of it, as the system closes a terminal to everyone when its session is over.
+///
+/// `None` on Linux, which gives the master all that was written and only then the end, and where
+/// that end would not come while this is open. `None` too if it cannot be opened: the terminal
+/// is then as it is without.
+pub fn hold(master: BorrowedFd<'_>) -> Option<OwnedFd> {
+    if cfg!(target_os = "macos") {
+        own_slave(master).ok()
+    } else {
+        None
+    }
 }
 
 /// Tells the line discipline the input is UTF-8, so that erasing a character
@@ -355,6 +386,47 @@ mod tests {
         });
         assert_eq!(never.unwrap_err().raw_os_error(), Some(OPEN_AGAIN));
         assert_eq!(asked, OPENS);
+    }
+
+    /// A program that says a word and ends, on a terminal that is held.
+    fn a_word_and_the_end() -> (OwnedFd, Option<OwnedFd>, Child) {
+        let pty = open(DEFAULT_SIZE).unwrap();
+        let held = hold(pty.master.as_fd());
+        let mut request = NewSession::default();
+        request.argv = ["/bin/echo", "word"].map(|a| a.as_bytes().to_vec()).into();
+        let child = spawn(&pty.slave, &request).unwrap();
+        (pty.master, held, child)
+    }
+
+    #[test]
+    fn what_a_program_says_last_is_there_however_late_it_is_read() {
+        let (master, held, mut child) = a_word_and_the_end();
+        // Without the hold macOS throws it away about 0.6 s after the program ended.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let mut buf = [0u8; 64];
+        let n = sys::read_fd(master.as_fd(), &mut buf).unwrap();
+        assert_eq!(buf.get(..n), Some(&b"word\r\n"[..]));
+        assert!(child.wait().unwrap().success());
+        drop(held);
+        assert_eq!(read_until_end(&master), b"");
+    }
+
+    #[test]
+    fn a_program_whose_last_words_nobody_reads_ends_once_the_terminal_is_let_go_of() {
+        let (_master, held, mut child) = a_word_and_the_end();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let ended = child.try_wait().unwrap().is_some();
+        assert_eq!(
+            ended,
+            held.is_none(),
+            "it ends by itself only where nothing is held"
+        );
+        drop(held);
+        let since = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            assert!(since.elapsed().as_secs() < 10, "it never ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]
