@@ -165,16 +165,20 @@ fn a_client_that_stops_reading_is_dropped_and_the_program_never_stalls() {
     drop(typist);
 
     // The terminal keeps being read: the journal reaches the end of the
-    // program's output although nobody takes the bytes.
-    let start = Instant::now();
+    // program's output although nobody takes the bytes. A busy machine is slow about it; a
+    // stall is a program that gets no further.
+    let mut moved = (0, Instant::now());
     loop {
         let status = control.status();
         if status.offset >= 8_000_000 {
             assert_eq!(status.retained_from, status.offset - (1 << 20));
             break;
         }
+        if status.offset > moved.0 {
+            moved = (status.offset, Instant::now());
+        }
         assert!(
-            start.elapsed() < PATIENCE,
+            moved.1.elapsed() < PATIENCE,
             "the program stalled at {}",
             status.offset
         );
